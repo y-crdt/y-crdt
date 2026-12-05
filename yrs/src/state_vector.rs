@@ -1,5 +1,5 @@
 use crate::block::ClientID;
-use crate::lib0::{Decode, Decoder, Encode, Encoder};
+use crate::lib0::{Cursor, Decode, Decoder, DecoderV2, Encode, Encoder, EncoderV2};
 use crate::utils::client_hasher::ClientHasher;
 use crate::{ID, IdSet};
 use std::cmp::Ordering;
@@ -131,7 +131,10 @@ impl Decode for StateVector {
 impl Encode for StateVector {
     fn encode<E: Encoder>(&self, encoder: &mut E) {
         encoder.write_var(self.len());
-        for (&client, &clock) in self.iter() {
+        // highest client first, like yjs `writeStateVector`
+        let mut clients: Vec<_> = self.iter().collect();
+        clients.sort_unstable_by(|a, b| b.0.cmp(a.0));
+        for (&client, &clock) in clients {
             encoder.write_var(client.get());
             encoder.write_var(clock);
         }
@@ -195,6 +198,13 @@ impl Encode for Snapshot {
         self.delete_set.encode(encoder);
         self.state_map.encode(encoder)
     }
+
+    /// Same bytes as yjs `encodeSnapshotV2`, which writes no column buffers.
+    fn encode_v2(&self) -> Vec<u8> {
+        let mut encoder = EncoderV2::new();
+        self.encode(&mut encoder);
+        encoder.into_rest()
+    }
 }
 
 impl Decode for Snapshot {
@@ -203,15 +213,32 @@ impl Decode for Snapshot {
         let sm = StateVector::decode(decoder)?;
         Ok(Snapshot::new(sm, ds))
     }
+
+    /// Reads the output of yjs `encodeSnapshotV2`.
+    fn decode_v2(data: &[u8]) -> Result<Self, crate::lib0::Error> {
+        Self::decode(&mut DecoderV2::rest(Cursor::new(data)))
+    }
 }
 
 #[cfg(test)]
 mod test {
     use crate::block::ClientID;
-    use crate::lib0::Decode;
-    use crate::{Doc, StateVector};
+    use crate::lib0::{Decode, Encode};
+    use crate::{Doc, Snapshot, StateVector};
     use std::cmp::Ordering;
     use std::iter::FromIterator;
+
+    #[test]
+    fn snapshot_encoding_matches_yjs() {
+        // yjs `encodeSnapshot` and `encodeSnapshotV2` of one snapshot: clients 1 and 2,
+        // deletes 1:[1,3) 1:[6,9) 2:[1,2)
+        let v1 = [2, 2, 1, 1, 1, 1, 2, 1, 2, 6, 3, 2, 2, 3, 1, 10];
+        let v2 = [2, 2, 1, 1, 0, 1, 2, 1, 1, 3, 2, 2, 2, 3, 1, 10];
+        let snapshot = Snapshot::decode_v1(&v1).unwrap();
+        assert_eq!(Snapshot::decode_v2(&v2).unwrap(), snapshot);
+        assert_eq!(snapshot.encode_v1(), v1);
+        assert_eq!(snapshot.encode_v2(), v2);
+    }
 
     #[test]
     fn decode_rejects_length_amplification() {

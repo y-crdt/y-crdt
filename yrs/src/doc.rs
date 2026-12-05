@@ -48,7 +48,7 @@ pub struct Doc {
     pub(crate) pending_ds: Option<IdSet>,
 
     /// Sub-documents owned by this store, keyed by their guid.
-    pub(crate) subdocs: HashMap<Uuid, Doc>,
+    pub(crate) subdocs: HashMap<Uuid, Box<Doc>>,
 
     /// Pointer to a parent block - present only if a current document is a sub-document of another
     /// document.
@@ -216,7 +216,7 @@ impl Doc {
                     let mut options = opts.clone();
                     options.should_load = false;
                     let guid = options.guid.clone();
-                    let new_doc = Doc::new_subdoc(parent_ref, options.clone());
+                    let new_doc = Box::new(Doc::new_subdoc(parent_ref, options.clone()));
                     parent_txn.doc.subdocs.insert(guid.clone(), new_doc);
                     // Update ItemContent with new options
                     item.content = ItemContent::Doc(None, options);
@@ -590,12 +590,12 @@ impl Doc {
 
     /// Returns a collection of sub documents linked within the structures of this document store.
     pub fn subdocs(&self) -> impl Iterator<Item = &Doc> {
-        self.subdocs.values()
+        self.subdocs.values().map(Box::as_ref)
     }
 
     /// Returns a collection of sub documents linked within the structures of this document store.
     pub fn subdocs_mut(&mut self) -> impl Iterator<Item = &mut Doc> {
-        self.subdocs.values_mut()
+        self.subdocs.values_mut().map(Box::as_mut)
     }
 
     /// Returns a collection of globally unique identifiers of sub documents linked within
@@ -604,14 +604,21 @@ impl Doc {
         self.subdocs.keys()
     }
 
+    /// Stores a locally inserted `subdoc` in place of the empty one created when its `item` was
+    /// integrated. The document stays at its address.
+    pub(crate) fn attach_subdoc(&mut self, item: ItemPtr, mut subdoc: Box<Doc>) {
+        subdoc.parent = Some(item);
+        self.subdocs.insert(subdoc.options.guid.clone(), subdoc);
+    }
+
     /// Returns a mutable reference to a subdoc by guid.
     pub(crate) fn subdoc_mut(&mut self, guid: &Uuid) -> Option<&mut Doc> {
-        self.subdocs.get_mut(guid)
+        self.subdocs.get_mut(guid).map(Box::as_mut)
     }
 
     /// Returns a reference to a subdoc by guid.
     pub(crate) fn subdoc(&self, guid: &Uuid) -> Option<&Doc> {
-        self.subdocs.get(guid)
+        self.subdocs.get(guid).map(Box::as_ref)
     }
 
     pub(crate) fn follow_redone(&self, id: &ID) -> Option<ItemSlice> {
@@ -1668,7 +1675,7 @@ mod test {
             let mut txn = doc.transact_mut();
             txn.node_mut("mysubdocs")
                 .unwrap()
-                .insert_attr("a", In::Doc(doc_a));
+                .insert_attr("a", In::from(doc_a));
             load_subdoc(&mut txn, &uuid_a);
             commit_subdocs(txn)
         };
@@ -1710,7 +1717,7 @@ mod test {
         let mut txn = doc.transact_mut();
         txn.node_mut("mysubdocs")
             .unwrap()
-            .insert_attr("b", In::Doc(doc_b));
+            .insert_attr("b", In::from(doc_b));
         let actual = commit_subdocs(txn);
         assert_eq!(actual, Some((vec![uuid_a.clone()], vec![], vec![])));
 
@@ -1731,7 +1738,7 @@ mod test {
             let mut txn = doc.transact_mut();
             txn.node_mut("mysubdocs")
                 .unwrap()
-                .insert_attr("c", In::Doc(doc_c));
+                .insert_attr("c", In::from(doc_c));
             load_subdoc(&mut txn, &uuid_c);
             commit_subdocs(txn)
         };
@@ -1784,6 +1791,81 @@ mod test {
         assert_eq!(guids, vec![uuid_c.clone()]);
     }
 
+    /// A standalone document with `text` in its root node `text`.
+    fn doc_with_text(text: &str) -> Doc {
+        let mut doc = Doc::new();
+        doc.transact_mut().node_mut("text").unwrap().push_text(text);
+        doc
+    }
+
+    /// Content of the root node `text` of a subdocument `guid`.
+    fn subdoc_text(doc: &Doc, guid: &Uuid) -> String {
+        let subdoc = doc.subdocs().find(|d| d.guid() == guid).unwrap();
+        assert!(subdoc.is_subdoc());
+        let txn = subdoc.transact();
+        txn.node("text").map(|n| n.to_string()).unwrap_or_default()
+    }
+
+    #[test]
+    fn inserted_subdoc_retains_content() {
+        let mut doc = Doc::with_client_id(1);
+        let in_array = doc_with_text("array");
+        let in_attr = doc_with_text("attribute");
+        let in_delta = doc_with_text("delta");
+        let guids = [in_array.guid(), in_attr.guid(), in_delta.guid()].map(Uuid::clone);
+        {
+            let mut txn = doc.transact_mut();
+            let mut docs = txn.node_mut("docs").unwrap();
+            docs.insert(0, in_array);
+            docs.insert_attr("a", in_attr);
+            let nested = Delta::new().insert(in_delta);
+            docs.apply_delta(
+                Delta::new()
+                    .retain(1)
+                    .insert(In::Node(Box::new(nested), None)),
+            );
+        }
+        assert_eq!(subdoc_text(&doc, &guids[0]), "array");
+        assert_eq!(subdoc_text(&doc, &guids[1]), "attribute");
+        assert_eq!(subdoc_text(&doc, &guids[2]), "delta");
+    }
+
+    #[test]
+    fn inserted_subdoc_stays_editable() {
+        let mut doc = Doc::with_client_id(1);
+        let subdoc = doc_with_text("hello");
+        let guid = subdoc.guid().clone();
+        doc.transact_mut()
+            .node_mut("docs")
+            .unwrap()
+            .insert(0, subdoc);
+        let subdoc = doc.subdocs_mut().find(|d| d.guid() == &guid).unwrap();
+        subdoc
+            .transact_mut()
+            .node_mut("text")
+            .unwrap()
+            .push_text(" world");
+        assert_eq!(subdoc_text(&doc, &guid), "hello world");
+    }
+
+    #[test]
+    fn inserted_subdoc_keeps_address() {
+        let mut doc = Doc::with_client_id(1);
+        let subdoc = Box::new(doc_with_text("hello"));
+        let guid = subdoc.guid().clone();
+        let addr: *const Doc = &*subdoc;
+        {
+            let mut txn = doc.transact_mut();
+            let mut docs = txn.node_mut("docs").unwrap();
+            docs.insert(0, In::Doc(subdoc));
+            for i in 1..100 {
+                docs.insert(i, Doc::new()); // grows the subdocs map
+            }
+        }
+        let subdoc = doc.subdocs().find(|d| d.guid() == &guid).unwrap();
+        assert!(std::ptr::eq(subdoc, addr));
+    }
+
     #[test]
     fn subdoc_load_edge_cases() {
         let mut doc = Doc::with_client_id(1);
@@ -1792,7 +1874,7 @@ mod test {
 
         let last_event = {
             let mut txn = doc.transact_mut();
-            txn.node_mut("test").unwrap().insert(0, In::Doc(subdoc_1));
+            txn.node_mut("test").unwrap().insert(0, In::from(subdoc_1));
             let subdoc_ref = txn.doc.subdoc(&uuid_1).unwrap();
             assert!(subdoc_ref.should_load());
             assert!(!subdoc_ref.auto_load());
@@ -1882,7 +1964,7 @@ mod test {
 
         let inserted = {
             let mut txn = doc.transact_mut();
-            txn.node_mut("test").unwrap().insert(0, In::Doc(subdoc_1));
+            txn.node_mut("test").unwrap().insert(0, In::from(subdoc_1));
             commit_subdocs(txn)
         };
         {
@@ -2165,7 +2247,7 @@ mod test {
         data: [&str; N],
     ) -> NodeRef<&'tx mut TransactionMut<'doc>> {
         let mut map = txn.node_mut("map").unwrap();
-        let Out::Node(txt) = map.insert_attr("text", In::Node(Box::new(Delta::new()))) else {
+        let Out::Node(txt) = map.insert_attr("text", In::from(Delta::new())) else {
             unreachable!()
         };
         let mut txt = txn.node_mut(txt.id).unwrap();

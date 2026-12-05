@@ -13,7 +13,7 @@ fn insert_attribute() {
     let Out::Node(xml1) = t1
         .node_mut("xml")
         .unwrap()
-        .push_back(In::Node(Box::new(Delta::with_name("div"))))
+        .push_back(In::from(Delta::with_name("div")))
     else {
         panic!("expected a nested node")
     };
@@ -30,7 +30,7 @@ fn insert_attribute() {
     let Out::Node(xml2) = t2
         .node_mut("xml")
         .unwrap()
-        .push_back(In::Node(Box::new(Delta::with_name("div"))))
+        .push_back(In::from(Delta::with_name("div")))
     else {
         panic!("expected a nested node")
     };
@@ -51,7 +51,7 @@ fn event_observers() {
         let out = txn
             .node_mut("xml")
             .unwrap()
-            .insert(0, In::Node(Box::new(Delta::with_name("test"))));
+            .insert(0, In::from(Delta::with_name("test")));
         let Out::Node(xml) = out else {
             panic!("expected a nested node")
         };
@@ -108,10 +108,10 @@ fn event_observers() {
     let (n1, n2) = {
         let mut txn = d1.transact_mut();
         let mut node = txn.node_mut(xml.clone()).unwrap();
-        let Out::Node(n1) = node.insert(0, In::Node(Box::new(Delta::new().insert_text("")))) else {
+        let Out::Node(n1) = node.insert(0, In::from(Delta::new().insert_text(""))) else {
             unreachable!()
         };
-        let Out::Node(n2) = node.insert(1, In::Node(Box::new(Delta::with_name("div")))) else {
+        let Out::Node(n2) = node.insert(1, In::from(Delta::with_name("div"))) else {
             unreachable!()
         };
         txn.commit(&mut on_commit(|t| delta = t.delta(xml.clone(), true)));
@@ -129,7 +129,7 @@ fn event_observers() {
         let mut txn = d1.transact_mut();
         let mut node = txn.node_mut(xml.clone()).unwrap();
         node.remove(1, 1);
-        let Out::Node(n) = node.insert(1, In::Node(Box::new(Delta::with_name("p")))) else {
+        let Out::Node(n) = node.insert(1, In::from(Delta::with_name("p"))) else {
             unreachable!()
         };
         txn.commit(&mut on_commit(|t| delta = t.delta(xml.clone(), true)));
@@ -402,10 +402,10 @@ fn apply_delta_modify_nested_node() {
     let mut txn = doc.transact_mut();
     let (div, span) = {
         let mut root = txn.node_mut("xml").unwrap();
-        let Out::Node(div) = root.push_back(In::Node(Box::new(Delta::with_name("div")))) else {
+        let Out::Node(div) = root.push_back(In::from(Delta::with_name("div"))) else {
             unreachable!()
         };
-        let Out::Node(span) = root.push_back(In::Node(Box::new(Delta::with_name("span")))) else {
+        let Out::Node(span) = root.push_back(In::from(Delta::with_name("span"))) else {
             unreachable!()
         };
         (div.id, span.id)

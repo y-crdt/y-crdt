@@ -249,6 +249,28 @@ impl<'a> DecoderV2<'a> {
         })
     }
 
+    /// Decoder of a payload without the column buffers.
+    pub(crate) fn rest(cursor: Cursor<'a>) -> Self {
+        DecoderV2 {
+            cursor,
+            ds_curr_val: 0,
+            keys: Vec::new(),
+            key_clock_decoder: IntDiffOptRleDecoder::new(Cursor::empty()),
+            client_decoder: UIntOptRleDecoder::new(Cursor::empty()),
+            left_clock_decoder: IntDiffOptRleDecoder::new(Cursor::empty()),
+            right_clock_decoder: IntDiffOptRleDecoder::new(Cursor::empty()),
+            info_decoder: RleDecoder::new(Cursor::empty()),
+            string_decoder: StringDecoder {
+                buf: "",
+                len_decoder: UIntOptRleDecoder::new(Cursor::empty()),
+                pos: 0,
+            },
+            parent_info_decoder: RleDecoder::new(Cursor::empty()),
+            type_ref_decoder: UIntOptRleDecoder::new(Cursor::empty()),
+            len_decoder: UIntOptRleDecoder::new(Cursor::empty()),
+        }
+    }
+
     fn read_usize(buf: &[u8], idx: &mut usize) -> Result<usize, Error> {
         let mut num: usize = 0;
         let mut len: usize = 0;

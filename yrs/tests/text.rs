@@ -953,7 +953,7 @@ fn diff_with_embedded_items() {
     let image = Any::Buffer(vec![0, 0, 0, 0].into());
     // like Yjs v14 insertContent, an insert without attrs unsets formats active at the position
     text.insert(5, image.clone()); // insert binary after "hello"
-    let array = text.insert(5, In::Node(Box::new(Delta::new()))); // insert array ref after "hello"
+    let array = text.insert(5, In::from(Delta::new())); // insert array ref after "hello"
 
     let italic_and_bold = Attrs::from([("b".into(), true.into()), ("i".into(), true.into())]);
     let expected = Delta::out()
@@ -1055,9 +1055,9 @@ fn delta_with_shared_ref() {
 
     let update = {
         let mut txn1 = d1.transact_mut();
-        txn1.node_mut("text").unwrap().apply_delta(
-            Delta::new().insert(In::Node(Box::new(Delta::new().insert_attr("key", "val")))),
-        );
+        txn1.node_mut("text")
+            .unwrap()
+            .apply_delta(Delta::new().insert(In::from(Delta::new().insert_attr("key", "val"))));
         let update = txn1.encode_update_v1();
         txn1.commit(&mut on_commit(|t| delta = t.delta("text", true)));
         update

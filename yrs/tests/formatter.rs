@@ -198,7 +198,7 @@ fn format_embed_in_bold() {
     let mut txn = doc.transact_mut();
     let mut root = txn.node_mut("root").unwrap();
     root.format(0, 2, &bold());
-    let embed = root.insert(1, In::Node(Box::new(Delta::new())));
+    let embed = root.insert(1, In::from(Delta::new()));
     drop(txn);
     let format = Some(Attribution::format::<Attribute>("bold", []));
     let expected = Delta::out()
@@ -722,7 +722,7 @@ fn align(value: &str) -> Attrs {
     Attrs::from([("align".into(), Any::from(value))])
 }
 
-fn paragraph(text: &str) -> In {
+fn paragraph(text: &str) -> In<'static> {
     In::from(Delta::with_name("paragraph").insert_text(text))
 }
 
@@ -771,7 +771,7 @@ fn render_deep<F: DeltaFormatter>(doc: &Doc, node: &str, fmt: &F) -> Delta {
     txn.node(node).unwrap().formatted(fmt).delta(&opts)
 }
 
-fn apply_fmt(doc: &mut Doc, node: &str, fmt: &DiffFormatter, d: Delta<In>) -> Delta<In> {
+fn apply_fmt(doc: &mut Doc, node: &str, fmt: &DiffFormatter, d: Delta<In>) -> Delta<In<'static>> {
     apply_fmt_with(doc, node, fmt, d, &mut NoReporter)
 }
 
@@ -782,7 +782,7 @@ fn apply_fmt_with<R: Reporter>(
     fmt: &DiffFormatter,
     d: Delta<In>,
     r: &mut R,
-) -> Delta<In> {
+) -> Delta<In<'static>> {
     let mut txn = doc.transact_mut();
     let fix = txn
         .node_mut(node)

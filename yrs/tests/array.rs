@@ -465,7 +465,7 @@ fn array_transactions() -> [Box<dyn Fn(&mut TransactionMut, &mut Rng)>; 4] {
         let mut yarray = txn.node_mut("array").unwrap();
         let pos = rng.between(0, yarray.len());
         let nested = Delta::new().insert(1).insert(2).insert(3).insert(4);
-        let Out::Node(array2) = yarray.insert(pos, In::Node(nested.into())) else {
+        let Out::Node(array2) = yarray.insert(pos, In::from(nested)) else {
             panic!("expected a nested node")
         };
         let expected: Vec<Out> = (1..=4).map(|i| Out::Any(Any::from(i))).collect();
@@ -476,7 +476,7 @@ fn array_transactions() -> [Box<dyn Fn(&mut TransactionMut, &mut Rng)>; 4] {
     fn insert_type_map(txn: &mut TransactionMut, rng: &mut Rng) {
         let mut yarray = txn.node_mut("array").unwrap();
         let pos = rng.between(0, yarray.len());
-        let Out::Node(map) = yarray.insert(pos, In::Node(Delta::new().into())) else {
+        let Out::Node(map) = yarray.insert(pos, In::from(Delta::new())) else {
             panic!("expected a nested node")
         };
         let mut map = txn.node_mut(map.id).unwrap();
@@ -552,7 +552,7 @@ fn observe_deep_event_order() {
 
     let mut txn = doc.transact_mut();
     let mut array = txn.node_mut("array").unwrap();
-    array.insert(0, In::Node(Delta::new().into()));
+    array.insert(0, In::from(Delta::new()));
     txn.commit(&mut crate::deep_paths("array", &mut paths));
 
     {

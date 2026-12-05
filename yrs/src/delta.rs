@@ -626,7 +626,7 @@ fn format_eq(a: Option<&Attrs>, b: Option<&Attrs>) -> bool {
     }
 }
 
-impl Delta<In> {
+impl Delta<In<'_>> {
     pub fn new() -> Self {
         Delta {
             name: None,
@@ -653,14 +653,14 @@ impl Delta<Out> {
     }
 }
 
-impl From<Delta<In>> for In {
+impl<'a> From<Delta<In<'a>>> for In<'a> {
     #[inline]
-    fn from(value: Delta<In>) -> Self {
-        In::Node(Box::new(value))
+    fn from(value: Delta<In<'a>>) -> Self {
+        In::Node(Box::new(value), None)
     }
 }
 
-impl From<Delta<Out>> for Delta<In> {
+impl From<Delta<Out>> for Delta<In<'_>> {
     #[inline]
     fn from(value: Delta<Out>) -> Self {
         value.map(In::from)

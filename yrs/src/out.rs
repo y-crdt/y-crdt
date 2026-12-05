@@ -80,14 +80,12 @@ impl Out {
     }
 }
 
-impl From<Out> for In {
+impl From<Out> for In<'_> {
     fn from(value: Out) -> Self {
         match value {
             Out::Any(any) => In::Any(any),
-            Out::Node(node) => In::Node(Box::new(
-                node.delta.map_or_else(Delta::new, |d| (*d).into()),
-            )),
-            Out::Doc(guid) => In::Doc(Doc::with_options(Options {
+            Out::Node(node) => In::from(node.delta.map_or_else(Delta::new, |d| (*d).into())),
+            Out::Doc(guid) => In::from(Doc::with_options(Options {
                 guid,
                 ..Options::default()
             })),

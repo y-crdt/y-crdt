@@ -867,7 +867,7 @@ impl Item {
                 let should_load = options.should_load;
                 // Subdocs are identified by guid: a newly integrated subdoc overrides
                 // any previously held one with the same guid.
-                let mut subdoc = Doc::with_options(options.clone());
+                let mut subdoc = Box::new(Doc::with_options(options.clone()));
                 subdoc.parent = Some(self_ptr);
                 doc.subdocs.insert(doc_guid.clone(), subdoc);
                 let subdocs = state.subdocs.get_or_init();

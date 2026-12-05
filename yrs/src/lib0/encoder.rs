@@ -214,6 +214,12 @@ impl EncoderV2 {
     }
 }
 
+impl EncoderV2 {
+    pub(crate) fn into_rest(self) -> Vec<u8> {
+        self.buf
+    }
+}
+
 impl Write for EncoderV2 {
     #[inline]
     fn write_all(&mut self, buf: &[u8]) {

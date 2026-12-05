@@ -409,12 +409,12 @@ fn negative_zero_decoding_v2() {
 
     let sequence = Delta::new()
         .insert_attr("id", "V9Uk9pxUKZIrW6cOkC0Rg".to_string())
-        .insert_attr("cuts", In::Node(Box::new(Delta::new())))
+        .insert_attr("cuts", In::from(Delta::new()))
         .insert_attr("name", "new sequence".to_string());
-    root.insert_attr("sequence", In::Node(Box::new(sequence)));
+    root.insert_attr("sequence", In::from(sequence));
     root.insert_attr("__version__", 1);
-    root.insert_attr("face_expressions", In::Node(Box::new(Delta::new())));
-    root.insert_attr("characters", In::Node(Box::new(Delta::new())));
+    root.insert_attr("face_expressions", In::from(Delta::new()));
+    root.insert_attr("characters", In::from(Delta::new()));
     let expected = root.to_json();
 
     let buffer = txn.encode_state_as_update_v2(&StateVector::default());

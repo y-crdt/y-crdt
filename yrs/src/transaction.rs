@@ -295,7 +295,7 @@ impl<D: DocHandle> Transaction<D> {
     }
 
     pub fn subdoc(&self, guid: &Uuid) -> Option<&Doc> {
-        self.doc().subdocs.get(guid)
+        self.doc().subdoc(guid)
     }
 
     #[inline]
@@ -1063,15 +1063,19 @@ impl TransactionState {
     ) -> Option<ItemPtr> {
         let left = parent.map.get(&key).copied();
         let mut delta = None;
+        let mut subdoc = None;
+        let mut slot = None;
         let mut content = match value {
             In::Any(value) => ItemContent::Any(vec![value]),
-            In::Node(node) => {
+            In::Node(node, id) => {
                 let (inner, remainder) = Node::from_delta(*node);
                 delta = remainder;
+                slot = id;
                 ItemContent::Node(inner)
             }
             In::Doc(doc) => {
                 let options = doc.options.clone();
+                subdoc = Some(doc);
                 ItemContent::Doc(None, options)
             }
         };
@@ -1093,6 +1097,12 @@ impl TransactionState {
             content,
         )?;
         let block_ptr = self.integrate_item(doc, block, 0);
+        if let (Some(item), Some(subdoc)) = (block_ptr, subdoc) {
+            doc.attach_subdoc(item, subdoc);
+        }
+        if let (Some(item), Some(slot)) = (block_ptr, slot) {
+            *slot = item.id;
+        }
 
         if let Some(remainder) = delta {
             crate::node_ref::apply_delta(

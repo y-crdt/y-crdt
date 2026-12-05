@@ -117,7 +117,7 @@ where
     /// DiffRenderer): that part of the change is not applied to the document, and its inverse
     /// (`lib0/delta` `inverse` against the node's rendered state) is returned — the change is
     /// immediately reverted.
-    pub fn apply_delta(&mut self, delta: Delta<In>) -> Delta<In> {
+    pub fn apply_delta(&mut self, delta: Delta<In>) -> Delta<In<'static>> {
         let ptr = self.node.ptr;
         let (doc, state) = self.node.txn.split_mut();
         let mut fix = Delta::new();
@@ -373,7 +373,7 @@ where
     /// # Panics
     ///
     /// Panics if `index` is greater than the current length of this type's children.
-    pub fn insert(&mut self, index: u32, value: impl Into<In>) -> Out {
+    pub fn insert<'a>(&mut self, index: u32, value: impl Into<In<'a>>) -> Out {
         let mut cursor = self.seek(index).unwrap();
         let (doc, state) = self.txn.split_mut();
         let item = cursor.insert(doc, state, value.into(), None).unwrap();
@@ -385,7 +385,11 @@ where
     /// # Panics
     ///
     /// Panics if `index` is greater than the current length of this type's children.
-    pub fn insert_range(&mut self, index: u32, values: impl IntoIterator<Item = impl Into<In>>) {
+    pub fn insert_range<'a>(
+        &mut self,
+        index: u32,
+        values: impl IntoIterator<Item = impl Into<In<'a>>>,
+    ) {
         let delta = Delta::new()
             .retain(index)
             .insert_range(values.into_iter().map(Into::into));
@@ -415,13 +419,13 @@ where
 
     /// Prepends content to the beginning of this type's children.
     #[inline]
-    pub fn push_front(&mut self, content: impl Into<In>) -> Out {
+    pub fn push_front<'a>(&mut self, content: impl Into<In<'a>>) -> Out {
         self.insert(0, content)
     }
 
     /// Appends content to the end of this type's children.
     #[inline]
-    pub fn push_back(&mut self, content: impl Into<In>) -> Out {
+    pub fn push_back<'a>(&mut self, content: impl Into<In<'a>>) -> Out {
         self.insert(self.ptr.content_len, content)
     }
 
@@ -458,7 +462,7 @@ where
     }
 
     /// Inserts or updates an attribute value.
-    pub fn insert_attr(&mut self, name: impl Into<Arc<str>>, value: impl Into<In>) -> Out {
+    pub fn insert_attr<'a>(&mut self, name: impl Into<Arc<str>>, value: impl Into<In<'a>>) -> Out {
         let (doc, state) = self.txn.split_mut();
         let item = state
             .create_map_item(doc, self.ptr, name.into(), value.into())
@@ -536,7 +540,12 @@ struct FixPos {
 }
 
 impl FixPos {
-    fn append_modify(&mut self, fix: &mut Delta<In>, child_fix: Delta<In>, format: Option<&Attrs>) {
+    fn append_modify<'a>(
+        &mut self,
+        fix: &mut Delta<In<'a>>,
+        child_fix: Delta<In<'a>>,
+        format: Option<&Attrs>,
+    ) {
         fix.retain_with(self.expected.saturating_sub(self.len));
         fix.modify_attributed_with(child_fix, format, None);
         self.len = self.expected + 1;
@@ -653,7 +662,7 @@ fn apply_attr_ops<F: DeltaFormatter>(
                 }
                 None => {
                     state
-                        .create_map_item(doc, node, key, In::Node(delta))
+                        .create_map_item(doc, node, key, In::Node(delta, None))
                         .unwrap();
                 }
             },
@@ -1445,7 +1454,7 @@ impl<'a, F: DeltaFormatter> DeltaWalk<'a, F> {
                     fix.modify_attr_attributed_with(key.clone(), sub_fix, a);
                 }
                 (_, Some(child)) => {
-                    let value = In::Node(Box::new(self.node(child).into()));
+                    let value = In::Node(Box::new(self.node(child).into()), None);
                     fix.insert_attr_attributed_with(key.clone(), value, attribution);
                 }
                 (_, None) => match content.get_last() {
@@ -1484,7 +1493,7 @@ impl<'a, F: DeltaFormatter> DeltaWalk<'a, F> {
                 fix.insert_text_attributed_with(str, c.format, c.attribution);
             }
             ItemContent::Node(node) => {
-                let value = In::Node(Box::new(self.node(NodePtr::from(node)).into()));
+                let value = In::Node(Box::new(self.node(NodePtr::from(node)).into()), None);
                 fix.insert_range_attributed_with(std::iter::once(value), c.format, c.attribution);
             }
             content => {
@@ -2056,7 +2065,7 @@ fn update_format(formats: &mut Attrs, key: &Arc<str>, value: &Any) {
 
 #[cfg(test)]
 mod test {
-    use crate::{Any, Delta, Doc, In, Out, any};
+    use crate::{ClientID, Delta, Doc, ID, In, Out, any};
     use serde::Deserialize;
 
     #[derive(Debug, Deserialize, PartialEq)]
@@ -2071,11 +2080,7 @@ mod test {
         let p = Delta::with_name("p")
             .insert_attr("class", "x")
             .insert_text("ab");
-        let Out::Node(p) = txn
-            .node_mut("test")
-            .unwrap()
-            .push_back(In::Node(Box::new(p)))
-        else {
+        let Out::Node(p) = txn.node_mut("test").unwrap().push_back(In::from(p)) else {
             unreachable!()
         };
         let actual = txn.node(p.id).unwrap().to_json();
@@ -2089,8 +2094,8 @@ mod test {
         let mut txn = doc.transact_mut();
         let mut root = txn.node_mut("test").unwrap();
         root.insert_attr("ignored", true);
-        root.push_back(In::Node(Box::new(Delta::new().insert_attr("value", 1))));
-        root.push_back(In::Node(Box::new(Delta::new().insert_attr("value", 2))));
+        root.push_back(In::from(Delta::new().insert_attr("value", 1)));
+        root.push_back(In::from(Delta::new().insert_attr("value", 2)));
         let actual = Vec::<Inner>::deserialize(txn.node("test").unwrap()).unwrap();
         assert_eq!(actual, vec![Inner { value: 1 }, Inner { value: 2 }]);
     }
@@ -2108,10 +2113,7 @@ mod test {
         let mut txn = doc.transact_mut();
         let mut root = txn.node_mut("test").unwrap();
         root.insert_attr("title", "hello");
-        root.insert_attr(
-            "inner",
-            In::Node(Box::new(Delta::new().insert_attr("value", 1))),
-        );
+        root.insert_attr("inner", In::from(Delta::new().insert_attr("value", 1)));
         root.push_back("ignored child");
         let actual = Outer::deserialize(txn.node("test").unwrap()).unwrap();
         let expected = Outer {
@@ -2120,5 +2122,27 @@ mod test {
             missing: None,
         };
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn apply_delta_fills_node_slots() {
+        let mut doc = Doc::new();
+        let mut txn = doc.transact_mut();
+        let none = ID::new(ClientID::new(0), 0);
+        let (mut child, mut nested, mut attr) = (none, none, none);
+        let inner = Delta::new().insert(In::Node(Box::new(Delta::new()), Some(&mut nested)));
+        let delta = Delta::new()
+            .insert_text("a")
+            .insert(In::Node(Box::new(inner), Some(&mut child)))
+            .insert_attr("key", In::Node(Box::new(Delta::new()), Some(&mut attr)));
+        txn.node_mut("test").unwrap().apply_delta(delta);
+        let id = |out| match out {
+            Some(Out::Node(n)) => n.id,
+            _ => unreachable!(),
+        };
+        let root = txn.node("test").unwrap();
+        assert_eq!(id(root.get(1)), child.into());
+        assert_eq!(id(root.attr("key")), attr.into());
+        assert_eq!(id(txn.node(child).unwrap().get(0)), nested.into());
     }
 }

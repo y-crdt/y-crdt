@@ -29,6 +29,13 @@ pub struct Cursor<'a> {
     pub next: usize,
 }
 
+impl Cursor<'static> {
+    #[inline]
+    pub const fn empty() -> Self {
+        Cursor { buf: &[], next: 0 }
+    }
+}
+
 impl<'a> Cursor<'a> {
     pub fn new(buf: &'a [u8]) -> Cursor<'a> {
         Cursor { buf, next: 0 }

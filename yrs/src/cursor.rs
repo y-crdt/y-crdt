@@ -280,27 +280,34 @@ impl<'f, F: DeltaFormatter> Cursor<'f, F> {
             In::Any(any) => {
                 self.insert_content(doc, state, ItemContent::Any(vec![any]), attrs, None)
             }
-            In::Node(delta) => {
+            In::Node(delta, slot) => {
                 let (node, remainder) = Node::from_delta(*delta);
-                self.insert_content(doc, state, ItemContent::Node(node), attrs, remainder)
+                let content = ItemContent::Node(node);
+                let item = self.insert_content(doc, state, content, attrs, remainder)?;
+                if let Some(slot) = slot {
+                    *slot = item.id;
+                }
+                Some(item)
             }
             In::Doc(subdoc) => {
                 let content = ItemContent::Doc(None, subdoc.options.clone());
-                self.insert_content(doc, state, content, attrs, None)
+                let item = self.insert_content(doc, state, content, attrs, None)?;
+                doc.attach_subdoc(item, subdoc);
+                Some(item)
             }
         }
     }
 
     /// Inserts `values` at the cursor position, moving the cursor after them.
     /// Consecutive [In::Any] values are packed into a single block.
-    pub fn insert_range<I>(
+    pub fn insert_range<'a, I>(
         &mut self,
         doc: &mut Doc,
         state: &mut TransactionState,
         values: I,
         attrs: Option<&Attrs>,
     ) where
-        I: IntoIterator<Item = In>,
+        I: IntoIterator<Item = In<'a>>,
     {
         let mut pending = Vec::new();
         for value in values {
