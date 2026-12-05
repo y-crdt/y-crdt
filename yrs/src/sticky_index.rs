@@ -274,8 +274,8 @@ impl StickyIndex {
                 }
                 IndexScope::Relative(id)
             }
-            None if assoc == Assoc::Before => IndexScope::Absolute(branch.id()),
-            None => return None,
+            // like Yjs, an index at the end of a sequence is scoped to the type itself
+            None => IndexScope::Absolute(branch.id()),
         };
         Some(Self::new(context, assoc))
     }
@@ -651,7 +651,7 @@ mod test {
         let txn = doc.transact();
         let text = txn.node(text).unwrap();
         let len = text.len();
-        for i in 0..len {
+        for i in 0..=len {
             // for all types of associations..
             for assoc in [Assoc::After, Assoc::Before] {
                 let rel_pos = text.sticky_index(i, assoc).unwrap();
@@ -847,6 +847,48 @@ mod test {
             serde_json::from_value(serde_json::to_value(&end).unwrap()).unwrap();
         assert_eq!(json.get_offset(&txn).unwrap().index, 5);
     }
+
+    #[test]
+    fn sticky_index_at_type_end_follows_appended_content_when_right_associated() {
+        let mut doc = Doc::with_client_id(1);
+        let mut txn = doc.transact_mut();
+        txn.node_mut("text").unwrap().insert_text(0, "abc");
+        let paragraph = txn
+            .node_mut("prosemirror")
+            .unwrap()
+            .insert(0, Delta::with_name("paragraph"))
+            .node_id()
+            .unwrap();
+        let nested = txn
+            .node_mut(paragraph)
+            .unwrap()
+            .insert(0, Delta::new().insert_text("hello"))
+            .node_id()
+            .unwrap();
+
+        // like Yjs, an index at the end is scoped to the type rather than to an item
+        let root_end = txn
+            .node("text")
+            .unwrap()
+            .sticky_index(3, Assoc::After)
+            .unwrap();
+        let nested_end = txn
+            .node(nested.clone())
+            .unwrap()
+            .sticky_index(5, Assoc::After)
+            .unwrap();
+        assert_eq!(root_end, StickyIndex::from_type("text".into(), Assoc::After));
+        assert_eq!(
+            nested_end,
+            StickyIndex::from_type(nested.clone(), Assoc::After)
+        );
+
+        txn.node_mut("text").unwrap().insert_text(3, "d");
+        txn.node_mut(nested).unwrap().insert_text(5, "!");
+        assert_eq!(root_end.get_offset(&txn).unwrap().index, 4);
+        assert_eq!(nested_end.get_offset(&txn).unwrap().index, 6);
+    }
+
     #[test]
     fn sticky_index_round_trip_with_byte_offsets() {
         let mut doc = Doc::with_options(Options {
@@ -880,6 +922,6 @@ mod test {
         assert_eq!(resolved, Some(s.len() as u32));
 
         let resolved = sticky_index_roundtrip(s.len() as u32, Assoc::After);
-        assert_eq!(resolved, None);
+        assert_eq!(resolved, Some(s.len() as u32));
     }
 }

@@ -2043,6 +2043,52 @@ mod test {
         );
     }
 
+    /// Regression: undoing a deletion of an embedded type together with an attribute
+    /// change on it must restore the attribute consistently for remote peers. The
+    /// redone attribute item used to keep an origin from the original (deleted)
+    /// parent, so the value was correct locally but dropped after sync.
+    #[test]
+    fn undo_embedded_type_attribute() {
+        let mut d1 = Doc::with_client_id(1);
+        let mut d2 = Doc::with_client_id(2);
+
+        let button = node(&mut d1, "text", &mut NoReporter, |mut text| {
+            let button = Delta::new()
+                .insert_attr("type", "button")
+                .insert_attr("test", true);
+            text.insert(0, In::Node(Box::new(button), None))
+                .node_id()
+                .unwrap()
+        });
+        exchange_updates(&mut [&mut d1, &mut d2]);
+
+        let mut mgr = UndoManager::new();
+        node(&mut d1, "text", &mut NoReporter, |n| mgr.expand_scope(&n));
+
+        // change an attribute, then delete the embedded type
+        node(&mut d1, button, &mut mgr, |mut n| {
+            n.insert_attr("type", "paragraph");
+        });
+        node(&mut d1, "text", &mut mgr, |mut n| n.remove(0, 1));
+
+        // undo both operations at once
+        undo(&mut mgr, &mut d1);
+
+        let embedded = |doc: &Doc| {
+            let txn = doc.transact();
+            let Some(Out::Node(map)) = txn.node("text").unwrap().get(0) else {
+                panic!("expected an embedded map")
+            };
+            txn.node(map.id).unwrap().to_json()
+        };
+        let expected = any!({"attrs": {"type": "button", "test": true}});
+        assert_eq!(embedded(&d1), expected);
+
+        // remote peer must converge to the same attributes
+        exchange_updates(&mut [&mut d1, &mut d2]);
+        assert_eq!(embedded(&d2), expected);
+    }
+
     #[test]
     fn sticky_index_inside_redone_text_keeps_its_offset() {
         use crate::Assoc;

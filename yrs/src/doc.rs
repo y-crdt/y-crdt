@@ -1362,6 +1362,33 @@ mod test {
     }
 
     #[test]
+    fn snapshot_splitting_text_after_first_char() {
+        // https://github.com/y-crdt/y-crdt/issues/771
+        let mut options = Options::with_client_id(ClientID::new(1));
+        options.skip_gc = true;
+
+        let mut d1 = Doc::with_options(options);
+        d1.transact_mut().node_mut("text").unwrap().insert_text(0, "h");
+        let snapshot = d1.transact_mut().snapshot();
+        d1.transact_mut()
+            .node_mut("text")
+            .unwrap()
+            .insert_text(1, "llo");
+
+        let mut encoder = EncoderV1::new();
+        d1.transact_mut()
+            .encode_state_from_snapshot(&snapshot, &mut encoder)
+            .unwrap();
+        let update = Update::decode_v1(&encoder.to_vec()).unwrap();
+
+        let mut d2 = Doc::with_client_id(2);
+        d2.transact_mut().apply_update(update).unwrap();
+
+        let actual = d2.transact().node("text").unwrap().to_string();
+        assert_eq!(actual, "h");
+    }
+
+    #[test]
     fn snapshot_non_splitting_text() {
         let mut options = Options::default();
         options.skip_gc = true;
@@ -2156,6 +2183,48 @@ mod test {
                 order
             );
             assert!(!txn.has_missing_updates(), "order: {:?}", order);
+        }
+    }
+
+    #[test]
+    fn failed_retry_keeps_pending_update_dependencies() {
+        let mut d1 = Doc::with_client_id(1);
+        let mut d2 = Doc::with_client_id(2);
+        let mut d3 = Doc::with_client_id(3);
+        let insert_after = |doc: &mut Doc, after: &str, chunk: &str| {
+            let mut txn = doc.transact_mut();
+            let mut txt = txn.node_mut("t").unwrap();
+            let index = txt.to_string().find(after).map_or(0, |i| (i + after.len()) as u32);
+            txt.insert_text(index, chunk);
+            let mut r = Report::new(EncoderV1::new());
+            txn.commit(&mut r);
+            r.encoder.to_vec()
+        };
+        let apply = |doc: &mut Doc, updates: &[&Vec<u8>]| {
+            let mut txn = doc.transact_mut();
+            for u in updates {
+                txn.apply_update(Update::decode_v1(u).unwrap()).unwrap();
+            }
+        };
+
+        let a = insert_after(&mut d2, "", "a"); // 2#0
+        apply(&mut d1, &[&a]);
+        let b = insert_after(&mut d1, "a", "b"); // 1#0, waits for a
+        let c = insert_after(&mut d1, "b", "c"); // 1#1, never delivered
+        let x = insert_after(&mut d3, "", "x"); // 3#0, never delivered
+        apply(&mut d2, &[&x]);
+        let y = insert_after(&mut d2, "x", "y"); // 2#1, waits for x forever
+        apply(&mut d3, &[&a, &b, &c]);
+        let z = insert_after(&mut d3, "c", "z"); // 3#1, waits for c forever
+
+        for order in [[&a, &b, &y, &z], [&b, &y, &z, &a]] {
+            let mut d4 = Doc::with_client_id(4);
+            let mut txn = d4.transact_mut();
+            for u in order {
+                txn.apply_update(Update::decode_v1(u).unwrap()).unwrap();
+            }
+            assert_eq!(txn.node("t").unwrap().to_string(), "ab");
+            assert!(txn.has_missing_updates()); // y and z
         }
     }
 
