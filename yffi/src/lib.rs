@@ -11,8 +11,9 @@ use std::sync::Arc;
 use yrs::lib0::{Decode, Encode, EncoderV1};
 use yrs::node::{Attrs, NodePtr, PathSegment};
 use yrs::{
-    Any, Assoc, AttrOp, Delta, DeltaOptions, In, JsonPath, JsonPathEval, LinkSource, NoReporter,
-    NodeID, NodeRef, Op, Options, Reporter, Snapshot, StateVector, StickyIndex, Subdocs, Update,
+    Any, Assoc, AttrOp, ClientID, Delta, DeltaOptions, ID, In, JsonPath, JsonPathEval, LinkSource,
+    NoReporter, NodeID, NodeRef, Op, Options, Reporter, Snapshot, StateVector, StickyIndex,
+    Subdocs, Update,
 };
 
 /// A Yrs document. All nodes live within a document and are read and written via transactions.
@@ -156,11 +157,11 @@ impl From<Vec<u8>> for YBinary {
     }
 }
 
-unsafe fn slice<'a, T>(ptr: *const T, len: u32) -> &'a [T] {
+unsafe fn slice<'a, T>(ptr: *mut T, len: u32) -> &'a mut [T] {
     if ptr.is_null() || len == 0 {
-        &[]
+        &mut []
     } else {
-        std::slice::from_raw_parts(ptr, len as usize)
+        std::slice::from_raw_parts_mut(ptr, len as usize)
     }
 }
 
@@ -272,7 +273,8 @@ pub unsafe extern "C" fn ydoc(options: *const c_char) -> *mut Doc {
     Box::into_raw(Box::new(Doc::with_options(options)))
 }
 
-/// Releases a document. Must not be called on subdocuments borrowed from `ytransaction_subdoc`.
+/// Releases a document. Must not be called on subdocuments: the ones borrowed from
+/// `ytransaction_subdoc` or passed to `ynode_apply_delta`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ydoc_destroy(doc: *mut Doc) {
     if !doc.is_null() {
@@ -782,7 +784,7 @@ pub unsafe extern "C" fn ynode_quote(
 pub const Y_IN_JSON: u8 = 0;
 /// `YIn` tag: nested node, its delta is the initial content (`NULL` = empty node).
 pub const Y_IN_NODE: u8 = 1;
-/// `YIn` tag: subdocument. The `Doc` pointer is consumed by a successful conversion.
+/// `YIn` tag: subdocument. `ynode_apply_delta` takes over the `Doc` pointer.
 pub const Y_IN_DOC: u8 = 2;
 
 /// Value inserted into a node. Owned by the caller, except `Y_IN_DOC` pointers.
@@ -791,13 +793,16 @@ pub const Y_IN_DOC: u8 = 2;
 pub struct YIn {
     pub tag: u8,
     pub value: YInValue,
+    /// Used only in `Y_IN_NODE`: if not null, after `ynode_apply_delta` it will store a JSON
+    /// representation of newly inserted node (can be used later by `ynode`).
+    pub out: *mut *mut c_char,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub union YInValue {
     pub json: *const c_char,
-    pub node: *const YDelta,
+    pub node: *mut YDelta,
     pub doc: *mut Doc,
 }
 
@@ -827,13 +832,13 @@ pub union YDeltaOpValue {
     pub len: u32,
     pub text: *const c_char,
     pub items: YItems,
-    pub delta: *const YDelta,
+    pub delta: *mut YDelta,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct YItems {
-    pub items: *const YIn,
+    pub items: *mut YIn,
     pub len: u32,
 }
 
@@ -857,7 +862,7 @@ pub struct YAttrOp {
 #[derive(Clone, Copy)]
 pub union YAttrOpValue {
     pub value: YIn,
-    pub delta: *const YDelta,
+    pub delta: *mut YDelta,
 }
 
 /// Changes to a node. `name` is an optional XML tag, `link` an optional JSON link source (see
@@ -866,9 +871,9 @@ pub union YAttrOpValue {
 #[derive(Clone, Copy)]
 pub struct YDelta {
     pub name: *const c_char,
-    pub children: *const YDeltaOp,
+    pub children: *mut YDeltaOp,
     pub children_len: u32,
-    pub attrs: *const YAttrOp,
+    pub attrs: *mut YAttrOp,
     pub attrs_len: u32,
     pub link: *const c_char,
 }
@@ -876,9 +881,9 @@ pub struct YDelta {
 #[unsafe(no_mangle)]
 pub extern "C" fn ydelta(
     name: *const c_char,
-    children: *const YDeltaOp,
+    children: *mut YDeltaOp,
     children_len: u32,
-    attrs: *const YAttrOp,
+    attrs: *mut YAttrOp,
     attrs_len: u32,
 ) -> YDelta {
     YDelta {
@@ -896,7 +901,7 @@ pub extern "C" fn ydelta(
 pub extern "C" fn ydelta_link(link: *const c_char) -> YDelta {
     YDelta {
         link,
-        ..ydelta(null(), null(), 0, null(), 0)
+        ..ydelta(null(), null_mut(), 0, null_mut(), 0)
     }
 }
 
@@ -905,14 +910,16 @@ pub extern "C" fn yin_json(json: *const c_char) -> YIn {
     YIn {
         tag: Y_IN_JSON,
         value: YInValue { json },
+        out: null_mut(),
     }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn yin_node(delta: *const YDelta) -> YIn {
+pub extern "C" fn yin_node(delta: *mut YDelta) -> YIn {
     YIn {
         tag: Y_IN_NODE,
         value: YInValue { node: delta },
+        out: null_mut(),
     }
 }
 
@@ -921,6 +928,7 @@ pub extern "C" fn yin_doc(doc: *mut Doc) -> YIn {
     YIn {
         tag: Y_IN_DOC,
         value: YInValue { doc },
+        out: null_mut(),
     }
 }
 
@@ -943,7 +951,7 @@ pub extern "C" fn ydelta_insert_text(text: *const c_char, format: *const c_char)
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn ydelta_insert(items: *const YIn, len: u32, format: *const c_char) -> YDeltaOp {
+pub extern "C" fn ydelta_insert(items: *mut YIn, len: u32, format: *const c_char) -> YDeltaOp {
     YDeltaOp {
         tag: Y_OP_INSERT,
         format,
@@ -963,7 +971,7 @@ pub extern "C" fn ydelta_remove(len: u32) -> YDeltaOp {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn ydelta_modify(delta: *const YDelta, format: *const c_char) -> YDeltaOp {
+pub extern "C" fn ydelta_modify(delta: *mut YDelta, format: *const c_char) -> YDeltaOp {
     YDeltaOp {
         tag: Y_OP_MODIFY,
         format,
@@ -985,12 +993,12 @@ pub extern "C" fn yattr_remove(key: *const c_char) -> YAttrOp {
     YAttrOp {
         key,
         tag: Y_ATTR_REMOVE,
-        value: YAttrOpValue { delta: null() },
+        value: YAttrOpValue { delta: null_mut() },
     }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn yattr_modify(key: *const c_char, delta: *const YDelta) -> YAttrOp {
+pub extern "C" fn yattr_modify(key: *const c_char, delta: *mut YDelta) -> YAttrOp {
     YAttrOp {
         key,
         tag: Y_ATTR_MODIFY,
@@ -998,10 +1006,16 @@ pub extern "C" fn yattr_modify(key: *const c_char, delta: *const YDelta) -> YAtt
     }
 }
 
-/// Subdocuments met during conversion, consumed only once whole delta converted successfully.
-type Docs = Vec<*mut Doc>;
+/// `YIn::out` pointers with the boxed ids yrs fills for them during `ynode_apply_delta`.
+type Outs = Vec<(*mut *mut c_char, *mut ID)>;
 
-unsafe fn to_delta(delta: &YDelta, docs: &mut Docs) -> Option<Delta<In>> {
+/// Id of a node that was not inserted.
+const NO_ID: ID = ID {
+    client: ClientID::new(0),
+    clock: u32::MAX,
+};
+
+unsafe fn to_delta(delta: YDelta, outs: &mut Outs) -> Option<Delta<In<'static>>> {
     let mut result = Delta::new();
     if !delta.name.is_null() {
         result.name = Some(to_str(delta.name)?.into());
@@ -1009,22 +1023,29 @@ unsafe fn to_delta(delta: &YDelta, docs: &mut Docs) -> Option<Delta<In>> {
     if !delta.link.is_null() {
         result.link = Some(parse::<LinkSource>(delta.link)?);
     }
-    let children = slice(delta.children, delta.children_len);
-    result.children.reserve_exact(children.len());
-    for op in children {
-        result.children.push(to_op(op, docs)?);
+    result.children.reserve_exact(delta.children_len as usize);
+    result.attrs.reserve(delta.attrs_len as usize);
+
+    // children
+    let mut ptr = delta.children;
+    for _ in 0..delta.children_len {
+        let child_op = to_op(ptr.read(), outs)?;
+        result.children.push(child_op);
+        ptr = ptr.offset(1);
     }
-    let attrs = slice(delta.attrs, delta.attrs_len);
-    result.attrs.reserve(attrs.len());
-    for attr in attrs {
-        result
-            .attrs
-            .insert(to_str(attr.key)?.into(), to_attr(attr, docs)?);
+    // attrs
+    let mut ptr = delta.attrs;
+    for _ in 0..delta.attrs_len {
+        let attr = ptr.read();
+        let key = to_str(attr.key)?;
+        let value = to_attr(attr, outs)?;
+        result.attrs.insert(key.into(), value);
+        ptr = ptr.offset(1);
     }
     Some(result)
 }
 
-unsafe fn to_op(op: &YDeltaOp, docs: &mut Docs) -> Option<Op<In>> {
+unsafe fn to_op(op: YDeltaOp, outs: &mut Outs) -> Option<Op<In<'static>>> {
     let format = if op.format.is_null() {
         None
     } else {
@@ -1043,11 +1064,12 @@ unsafe fn to_op(op: &YDeltaOp, docs: &mut Docs) -> Option<Op<In>> {
             attribution,
         },
         Y_OP_INSERT => {
-            let items = slice(op.value.items.items, op.value.items.len);
-            let items = items
-                .iter()
-                .map(|item| to_in(item, docs))
-                .collect::<Option<Vec<_>>>()?;
+            let mut items = Vec::with_capacity(op.value.len as usize);
+            let mut ptr = op.value.items.items;
+            for _ in 0..op.value.len {
+                items.push(to_in(ptr.read(), outs)?);
+                ptr = ptr.offset(1);
+            }
             Op::Insert {
                 items,
                 format,
@@ -1059,7 +1081,7 @@ unsafe fn to_op(op: &YDeltaOp, docs: &mut Docs) -> Option<Op<In>> {
             prev: None,
         },
         Y_OP_MODIFY => Op::Modify {
-            delta: Box::new(to_delta(op.value.delta.as_ref()?, docs)?),
+            delta: Box::new(to_delta(op.value.delta.read(), outs)?),
             format,
             attribution,
         },
@@ -1067,59 +1089,68 @@ unsafe fn to_op(op: &YDeltaOp, docs: &mut Docs) -> Option<Op<In>> {
     })
 }
 
-unsafe fn to_attr(op: &YAttrOp, docs: &mut Docs) -> Option<AttrOp<In>> {
+unsafe fn to_attr(op: YAttrOp, outs: &mut Outs) -> Option<AttrOp<In<'static>>> {
     Some(match op.tag {
-        Y_ATTR_UPDATE => AttrOp::update(to_in(&op.value.value, docs)?, None),
+        Y_ATTR_UPDATE => AttrOp::update(to_in(op.value.value, outs)?, None),
         Y_ATTR_REMOVE => AttrOp::remove(None),
-        Y_ATTR_MODIFY => AttrOp::modify(to_delta(op.value.delta.as_ref()?, docs)?),
+        Y_ATTR_MODIFY => AttrOp::modify(to_delta(op.value.delta.read(), outs)?),
         _ => return None,
     })
 }
 
-unsafe fn to_in(value: &YIn, docs: &mut Docs) -> Option<In> {
+unsafe fn to_in(value: YIn, outs: &mut Outs) -> Option<In<'static>> {
     match value.tag {
         Y_IN_JSON => Some(In::Any(parse::<Any>(value.value.json)?)),
-        Y_IN_NODE => match value.value.node.as_ref() {
-            None => Some(In::Node(Box::new(Delta::new()))),
-            Some(delta) => Some(In::Node(Box::new(to_delta(delta, docs)?))),
-        },
-        Y_IN_DOC => {
-            let ptr = value.value.doc;
-            let doc = ptr.as_ref()?;
-            if !docs.contains(&ptr) {
-                docs.push(ptr);
+        Y_IN_NODE => {
+            let mut out = None;
+            if !value.out.is_null() {
+                let id = Box::into_raw(Box::new(NO_ID));
+                outs.push((value.out, id));
+                out = Some(&mut *id);
             }
-            // only options are used on insert
-            Some(In::Doc(Doc::with_options(doc.options().clone())))
+            let delta = if value.value.node.is_null() {
+                Delta::new()
+            } else {
+                to_delta(value.value.node.read(), outs)?
+            };
+            Some(In::Node(Box::new(delta), out))
         }
+        Y_IN_DOC => Some(In::Doc(Box::from_raw(value.value.doc))),
         _ => None,
     }
 }
 
 /// Applies `delta` to a node. Converts the whole delta first: on conversion failure nothing is
-/// applied and no `Y_IN_DOC` pointer is consumed. Inserted subdocuments are reachable afterwards
-/// via `ytransaction_subdoc`. Returns 0 on success or an error code.
+/// applied. `Y_IN_DOC` documents are always taken over. Returns 0 on success or an error code.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ynode_apply_delta(
     node: *mut Node,
     txn: *mut Transaction,
-    delta: *const YDelta,
+    delta: *mut YDelta,
 ) -> u8 {
     let Some(txn) = (*txn).write() else {
         return ERR_READ_ONLY;
     };
-    let mut docs = Docs::new();
-    let Some(delta) = delta.as_ref().and_then(|d| to_delta(d, &mut docs)) else {
-        return ERR_DELTA_CONVERSION;
+    let delta = delta.read();
+    let mut outs = Outs::new();
+    let result = match to_delta(delta, &mut outs) {
+        None => ERR_DELTA_CONVERSION,
+        Some(delta) => {
+            let mut node = NodeRef::new(node_ptr(node), txn);
+            match catch_unwind(AssertUnwindSafe(|| node.apply_delta(delta))) {
+                Ok(()) => 0,
+                Err(_) => ERR_DELTA_APPLY,
+            }
+        }
     };
-    for doc in docs {
-        drop(Box::from_raw(doc));
+    // after applying delta, write down affected nodes and cleanup the boxed IDs
+    for (out, id) in outs {
+        let id = *Box::from_raw(id);
+        if result == 0 && id != NO_ID {
+            out.write(to_json(&NodeID::from(id)));
+        }
     }
-    let mut node = NodeRef::new(node_ptr(node), txn);
-    match catch_unwind(AssertUnwindSafe(|| node.apply_delta(delta))) {
-        Ok(()) => 0,
-        Err(_) => ERR_DELTA_APPLY,
-    }
+    result
 }
 
 /// Returns a JSON path from the document root to the node, e.g. `$.map.inner[2]`, accepted by
@@ -1323,7 +1354,13 @@ pub unsafe extern "C" fn yundo_manager_track(mgr: *mut UndoManager, txn: *const 
 /// Returns 0 (and ignores `meta`) if nothing was tracked since the last capture.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn yundo_manager_capture(mgr: *mut UndoManager, meta: *mut c_void) -> u8 {
-    (*mgr).capture(Meta(meta)) as u8
+    let captured = (*mgr).capture();
+    if captured {
+        if let Some(item) = (*mgr).undo_stack_mut().last_mut() {
+            item.meta = Meta(meta);
+        }
+    }
+    captured as u8
 }
 
 unsafe fn undo_redo(

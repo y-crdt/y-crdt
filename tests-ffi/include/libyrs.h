@@ -129,7 +129,7 @@ typedef struct YUndoManager YUndoManager;
 #define Y_IN_NODE 1
 
 /**
- * `YIn` tag: subdocument. The `Doc` pointer is consumed by a successful conversion.
+ * `YIn` tag: subdocument. `ynode_apply_delta` takes over the `Doc` pointer.
  */
 #define Y_IN_DOC 2
 
@@ -240,7 +240,7 @@ typedef struct YReporterVTable {
 
 typedef union YInValue {
   const char *json;
-  const struct YDelta *node;
+  struct YDelta *node;
   YDoc *doc;
 } YInValue;
 
@@ -250,10 +250,15 @@ typedef union YInValue {
 typedef struct YIn {
   uint8_t tag;
   union YInValue value;
+  /**
+   * Used only in `Y_IN_NODE`: if not null, after `ynode_apply_delta` it will store a JSON
+   * representation of newly inserted node (can be used later by `ynode`).
+   */
+  char **out;
 } YIn;
 
 typedef struct YItems {
-  const struct YIn *items;
+  struct YIn *items;
   uint32_t len;
 } YItems;
 
@@ -261,7 +266,7 @@ typedef union YDeltaOpValue {
   uint32_t len;
   const char *text;
   struct YItems items;
-  const struct YDelta *delta;
+  struct YDelta *delta;
 } YDeltaOpValue;
 
 /**
@@ -275,7 +280,7 @@ typedef struct YDeltaOp {
 
 typedef union YAttrOpValue {
   struct YIn value;
-  const struct YDelta *delta;
+  struct YDelta *delta;
 } YAttrOpValue;
 
 /**
@@ -293,9 +298,9 @@ typedef struct YAttrOp {
  */
 typedef struct YDelta {
   const char *name;
-  const struct YDeltaOp *children;
+  struct YDeltaOp *children;
   uint32_t children_len;
-  const struct YAttrOp *attrs;
+  struct YAttrOp *attrs;
   uint32_t attrs_len;
   const char *link;
 } YDelta;
@@ -358,7 +363,8 @@ void ybinary_destroy(struct YBinary binary);
 YDoc *ydoc(const char *options);
 
 /**
- * Releases a document. Must not be called on subdocuments borrowed from `ytransaction_subdoc`.
+ * Releases a document. Must not be called on subdocuments: the ones borrowed from
+ * `ytransaction_subdoc` or passed to `ynode_apply_delta`.
  */
 void ydoc_destroy(YDoc *doc);
 
@@ -584,9 +590,9 @@ char *ynode_quote(const YNode *node,
                   uint8_t end_exclusive);
 
 struct YDelta ydelta(const char *name,
-                     const struct YDeltaOp *children,
+                     struct YDeltaOp *children,
                      uint32_t children_len,
-                     const struct YAttrOp *attrs,
+                     struct YAttrOp *attrs,
                      uint32_t attrs_len);
 
 /**
@@ -596,7 +602,7 @@ struct YDelta ydelta_link(const char *link);
 
 struct YIn yin_json(const char *json);
 
-struct YIn yin_node(const struct YDelta *delta);
+struct YIn yin_node(struct YDelta *delta);
 
 struct YIn yin_doc(YDoc *doc);
 
@@ -604,24 +610,23 @@ struct YDeltaOp ydelta_retain(uint32_t len, const char *format);
 
 struct YDeltaOp ydelta_insert_text(const char *text, const char *format);
 
-struct YDeltaOp ydelta_insert(const struct YIn *items, uint32_t len, const char *format);
+struct YDeltaOp ydelta_insert(struct YIn *items, uint32_t len, const char *format);
 
 struct YDeltaOp ydelta_remove(uint32_t len);
 
-struct YDeltaOp ydelta_modify(const struct YDelta *delta, const char *format);
+struct YDeltaOp ydelta_modify(struct YDelta *delta, const char *format);
 
 struct YAttrOp yattr_update(const char *key, struct YIn value);
 
 struct YAttrOp yattr_remove(const char *key);
 
-struct YAttrOp yattr_modify(const char *key, const struct YDelta *delta);
+struct YAttrOp yattr_modify(const char *key, struct YDelta *delta);
 
 /**
  * Applies `delta` to a node. Converts the whole delta first: on conversion failure nothing is
- * applied and no `Y_IN_DOC` pointer is consumed. Inserted subdocuments are reachable afterwards
- * via `ytransaction_subdoc`. Returns 0 on success or an error code.
+ * applied. `Y_IN_DOC` documents are always taken over. Returns 0 on success or an error code.
  */
-uint8_t ynode_apply_delta(YNode *node, struct YTransaction *txn, const struct YDelta *delta);
+uint8_t ynode_apply_delta(YNode *node, struct YTransaction *txn, struct YDelta *delta);
 
 /**
  * Returns a JSON path from the document root to the node, e.g. `$.map.inner[2]`, accepted by

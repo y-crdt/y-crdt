@@ -172,6 +172,28 @@ TEST_CASE("Text insert with format") {
     ydoc_destroy(doc);
 }
 
+TEST_CASE("Inserted node reports its id") {
+    YDoc *doc = ydoc("{\"client_id\":1}");
+    YTransaction *txn = ydoc_write_transaction(doc, none());
+    YNode *array = ynode(txn, "\"array\"");
+
+    char *id = NULL;
+    YIn items[] = {yin_json("1"), yin_node(NULL)};
+    items[1].out = &id;
+    YDeltaOp ops[] = {ydelta_insert(items, 2, NULL)};
+    YDelta delta = ydelta(NULL, ops, 1, NULL, 0);
+    REQUIRE(ynode_apply_delta(array, txn, &delta) == 0);
+
+    REQUIRE(id != NULL);
+    YNode *child = ynode(txn, id);
+    REQUIRE(child != NULL);
+    CHECK(ynode_parent(child, txn) == array);
+    ystring_destroy(id);
+
+    ytransaction_commit(txn, NULL, NULL);
+    ydoc_destroy(doc);
+}
+
 TEST_CASE("Array insert JSON and nested node") {
     YDoc *doc = ydoc("{\"client_id\":1}");
     YTransaction *txn = ydoc_write_transaction(doc, none());
@@ -297,6 +319,7 @@ TEST_CASE("Subdocuments") {
     Captured events = {0};
 
     YDoc *sub = ydoc("{\"guid\":\"sub-guid\"}");
+    insert_text(sub, "\"text\"", 0, "kept"); // an inserted document keeps its content
     YTransaction *txn = ydoc_write_transaction(doc, none());
     YNode *array = ynode(txn, "\"docs\"");
     YIn items[] = {yin_doc(sub)};
@@ -305,25 +328,24 @@ TEST_CASE("Subdocuments") {
     REQUIRE(ynode_apply_delta(array, txn, &ops_delta) == 0);
     CHECK_STR(ynode_get_json(array, txn, 0), "{\"type\":\"doc\",\"guid\":\"sub-guid\"}");
     CHECK_STR(ytransaction_subdocs(txn), "[\"sub-guid\"]");
-    YDoc *live = ytransaction_subdoc(txn, "sub-guid");
-    REQUIRE(live != NULL);
+    CHECK(ytransaction_subdoc(txn, "sub-guid") == sub); // an inserted document keeps its address
     CHECK(ytransaction_subdoc(txn, "missing") == NULL);
 
-    // a failed conversion doesn't consume the doc
-    YDoc *other = ydoc(NULL);
-    YIn bad[] = {yin_doc(other), yin_json("{invalid")};
+    // a failed conversion releases its docs
+    YIn bad[] = {yin_json("{invalid"), yin_doc(ydoc(NULL))};
     YDeltaOp bad_ops[] = {ydelta_insert(bad, 2, NULL)};
     YDelta bad_ops_delta = ydelta(NULL, bad_ops, 1, NULL, 0);
     CHECK(ynode_apply_delta(array, txn, &bad_ops_delta) == ERR_DELTA_CONVERSION);
-    ydoc_destroy(other);
+    CHECK_STR(ytransaction_subdocs(txn), "[\"sub-guid\"]");
     ytransaction_commit(txn, &SUBDOCS, &events);
 
     REQUIRE(events.len == 1);
     CHECK(strstr((const char *) events.items[0].ptr, "\"added\":[\"sub-guid\"]") != NULL);
     captured_free(&events);
 
-    insert_text(live, "\"text\"", 0, "inside");
-    CHECK_STR(read_string(live, "\"text\""), "inside");
+    CHECK_STR(read_string(sub, "\"text\""), "kept");
+    insert_text(sub, "\"text\"", 4, " inside");
+    CHECK_STR(read_string(sub, "\"text\""), "kept inside");
     ydoc_destroy(doc);
 }
 
