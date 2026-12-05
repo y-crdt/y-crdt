@@ -128,19 +128,16 @@ where
     /// let mut mgr = UndoManager::new();
     /// mgr.expand_scope(&doc.transact_mut().node_mut("with-capture").unwrap());
     /// insert(&mut mgr, &mut doc, "with-capture", 0, "a");
-    /// mgr.capture(());
+    /// mgr.capture();
     /// insert(&mut mgr, &mut doc, "with-capture", 1, "b");
     /// undo(&mut mgr, &mut doc);
     /// assert_eq!(read(&doc, "with-capture"), "a"); // note that only 'b' was removed
     /// ```
-    pub fn capture(&mut self, meta: M) -> bool {
+    pub fn capture(&mut self) -> bool {
         if !self.open {
             return false;
         }
         self.open = false;
-        if let Some(item) = self.undo_stack.last_mut() {
-            item.meta = meta;
-        }
         true
     }
 
@@ -632,7 +629,7 @@ mod test {
             let mut mgr = UndoManager::new();
             node(&mut doc, "text", &mut NoReporter, |n| mgr.expand_scope(&n));
             node(&mut doc, "text", &mut mgr, |mut n| n.insert_text(0, "a"));
-            mgr.capture(());
+            mgr.capture();
             node(&mut doc, "text", &mut mgr, |mut n| n.insert_text(1, "b"));
             assert!(undo(&mut mgr, &mut doc).is_some());
             assert!(mgr.can_undo() && mgr.can_redo());
@@ -679,9 +676,9 @@ mod test {
 
         // follow redone items
         node(&mut d1, "test", &mut mgr, |mut n| n.insert_text(0, "a"));
-        mgr.capture(());
+        mgr.capture();
         node(&mut d1, "test", &mut mgr, |mut n| n.remove(0, 1));
-        mgr.capture(());
+        mgr.capture();
         undo(&mut mgr, &mut d1);
         assert_eq!(d1.transact().node("test").unwrap().to_string(), "a");
         undo(&mut mgr, &mut d1);
@@ -777,14 +774,14 @@ mod test {
         node(&mut d1, "test", &mut mgr, |mut n| {
             n.insert_attr("b", "initial".to_string())
         });
-        mgr.capture(());
+        mgr.capture();
         node(&mut d1, "test", &mut mgr, |mut n| {
             n.insert_attr("b", "val1".to_string())
         });
         node(&mut d1, "test", &mut mgr, |mut n| {
             n.insert_attr("b", "val2".to_string())
         });
-        mgr.capture(());
+        mgr.capture();
         undo(&mut mgr, &mut d1);
         assert_eq!(
             d1.transact().node("test").unwrap().attr("b").unwrap(),
@@ -926,7 +923,7 @@ mod test {
             map
         });
 
-        mgr.capture(());
+        mgr.capture();
 
         node(&mut d1, map.id.clone(), &mut mgr, |mut map| {
             map.insert_attr("a", 1);
@@ -1055,7 +1052,7 @@ mod test {
 
         assert_eq!(as_string(&mut d1), "<undefined><p>content</p></undefined>");
         // format textchild and revert that change
-        mgr.capture(());
+        mgr.capture();
         node(&mut d1, text_child, &mut mgr, |mut text| {
             text.format(3, 4, &Attrs::from([("bold".into(), any!({}))]))
         });
@@ -1094,7 +1091,8 @@ mod test {
             n.insert_text(0, "abc")
         });
         assert!(r.parents.contains(&txt));
-        assert!(mgr.capture(Metadata::from([("test".to_string(), 1)])));
+        assert!(mgr.capture());
+        mgr.undo_stack_mut().last_mut().unwrap().meta = Metadata::from([("test".to_string(), 1)]);
 
         let mut txn = doc.transact_mut();
         let item = mgr.undo(&mut txn).unwrap().unwrap();
@@ -1122,14 +1120,18 @@ mod test {
             let mut m1: UndoManager<Metadata> = UndoManager::new();
             node(&mut d1, "test", &mut NoReporter, |n| m1.expand_scope(&n));
 
-            let meta = || Metadata::from([("test".to_string(), 0)]);
+            fn capture(m: &mut UndoManager<Metadata>) {
+                m.capture();
+                m.undo_stack_mut().last_mut().unwrap().meta =
+                    Metadata::from([("test".to_string(), 0)]);
+            }
 
             node(&mut d1, "test", &mut m1, |mut n| n.insert_text(0, "c"));
-            m1.capture(meta());
+            capture(&mut m1);
             node(&mut d1, "test", &mut m1, |mut n| n.insert_text(0, "b"));
-            m1.capture(meta());
+            capture(&mut m1);
             node(&mut d1, "test", &mut m1, |mut n| n.insert_text(0, "a"));
-            m1.capture(meta());
+            capture(&mut m1);
 
             undo(&mut m1, &mut d1);
             assert_eq!(d1.transact().node("test").unwrap().to_string(), "bc");
@@ -1202,7 +1204,7 @@ mod test {
         );
 
         exchange_updates(&mut [&mut d1, &mut d2]);
-        mgr1.capture(());
+        mgr1.capture();
 
         node_with(&mut d1, d1_client_id, map1a, &mut mgr1, |mut map| {
             map.insert_attr("hello", "world modified".to_string());
@@ -1266,17 +1268,17 @@ mod test {
             let content = Delta::new().insert_attr("blocks", blocks("Type something"));
             design.insert_attr("text", content).node_id().unwrap()
         });
-        mgr.capture(());
+        mgr.capture();
 
         node(&mut doc, text.clone(), &mut mgr, |mut text| {
             text.insert_attr("blocks", blocks("Something"));
         });
-        mgr.capture(());
+        mgr.capture();
 
         node(&mut doc, text, &mut mgr, |mut text| {
             text.insert_attr("blocks", blocks("Something else"));
         });
-        mgr.capture(());
+        mgr.capture();
 
         let design_json = |doc: &mut Doc| {
             node(doc, "map", &mut NoReporter, |design| {
@@ -1310,7 +1312,7 @@ mod test {
             let content = Delta::new().insert_attr("x", 0).insert_attr("y", 0);
             root.insert_attr("a", content).node_id().unwrap()
         });
-        mgr.capture(());
+        mgr.capture();
 
         let mut set_point = |mgr: &mut UndoManager, x: i32, y: i32| {
             node(&mut doc, point.clone(), mgr, |mut point| {
@@ -1322,11 +1324,11 @@ mod test {
         };
 
         set_point(&mut mgr, 100, 100);
-        mgr.capture(());
+        mgr.capture();
         set_point(&mut mgr, 200, 200);
-        mgr.capture(());
+        mgr.capture();
         set_point(&mut mgr, 300, 300);
-        mgr.capture(());
+        mgr.capture();
 
         #[derive(Debug, Deserialize, PartialEq)]
         struct Point {
@@ -1388,20 +1390,20 @@ mod test {
                 .insert_attr("b", "0".to_string());
             f.insert(0, content).node_id().unwrap()
         });
-        mgr.capture(());
+        mgr.capture();
 
         // change one attribute
         node_with(&mut doc, ORIGIN, e.clone(), &mut mgr, |mut e| {
             e.insert_attr("a", "200".to_string());
         });
-        mgr.capture(());
+        mgr.capture();
 
         // change both attributes
         node_with(&mut doc, ORIGIN, e, &mut mgr, |mut e| {
             e.insert_attr("a", "180".to_string());
             e.insert_attr("b", "50".to_string());
         });
-        mgr.capture(());
+        mgr.capture();
 
         undo(&mut mgr, &mut doc);
         undo(&mut mgr, &mut doc);
@@ -1437,12 +1439,12 @@ mod test {
             let content = Delta::new().insert_attr("blocks", blocks("1"));
             design.insert_attr("text", content).node_id().unwrap()
         });
-        mgr.capture(());
+        mgr.capture();
         for content in ["1", "3", "4"] {
             node(&mut doc, text.clone(), &mut mgr, |mut text| {
                 text.insert_attr("blocks", blocks(content));
             });
-            mgr.capture(());
+            mgr.capture();
         }
         // {"text":{"blocks":{"text":"4"}}}
         undo(&mut mgr, &mut doc); // {"text":{"blocks":{"3"}}}
@@ -1484,7 +1486,7 @@ mod test {
         let attrs = Attrs::from([("bold".into(), true.into())]);
         node(&mut doc1, "test", &mut mgr, |mut n| n.format(13, 7, &attrs)); // D1: 'Attack ships <b>on fire</b> off the shoulder of Orion.'
 
-        mgr.capture(());
+        mgr.capture();
 
         send(&doc1, &mut doc2); // D2: 'Attack ships <b>on fire</b> off the shoulder of Orion.'
 
@@ -1497,7 +1499,7 @@ mod test {
         // equivalent yet (`to_delta` is not implemented). Original expected the delta:
         //   ["Attack ships ", <b>"on "</b>, "fire off the shoulder of Orion."]
 
-        mgr.capture(());
+        mgr.capture();
         send(&doc1, &mut doc2); // D2: 'Attack ships <b>on </b>fire off the shoulder of Orion.'
 
         undo(&mut mgr, &mut doc1); // D1: 'Attack ships <b>on fire</b> off the shoulder of Orion.'
@@ -1563,7 +1565,7 @@ mod test {
         };
 
         assert_eq!(nested_string(&mut d1), "initial text".to_string());
-        mgr.capture(());
+        mgr.capture();
         node(&mut d1, nested.clone(), &mut mgr, |mut nested| {
             let len = nested.len();
             nested.remove(0, len);
@@ -1608,32 +1610,32 @@ mod test {
         let s1 = node_with(&mut doc, client_id, "r", &mut mgr, |mut map| {
             map.insert_attr("s1", Delta::new()).node_id().unwrap()
         });
-        mgr.capture(());
+        mgr.capture();
 
         let a = node_with(&mut doc, client_id, s1.clone(), &mut mgr, |mut s1| {
             s1.insert_attr("a", Delta::new().insert("a1".to_string()))
                 .node_id()
                 .unwrap()
         });
-        mgr.capture(());
+        mgr.capture();
 
         let b = node_with(&mut doc, client_id, s1, &mut mgr, |mut s1| {
             s1.insert_attr("b", Delta::new().insert("b1".to_string()))
                 .node_id()
                 .unwrap()
         });
-        mgr.capture(());
+        mgr.capture();
 
         node_with(&mut doc, client_id, b, &mut mgr, |mut b| {
             b.insert(1, "b2".to_string())
         });
-        mgr.capture(());
+        mgr.capture();
 
         for (index, value) in [(1, "a3"), (2, "a4"), (3, "a5")] {
             node_with(&mut doc, client_id, a.clone(), &mut mgr, |mut a| {
                 a.insert(index, value.to_string())
             });
-            mgr.capture(());
+            mgr.capture();
         }
 
         #[derive(Debug, Deserialize, PartialEq)]
@@ -1691,15 +1693,15 @@ mod test {
         node(&mut d, s1.clone(), &mut mgr, |mut s1| {
             s1.insert_attr("b1", Delta::new().insert_attr("f1", 11));
         });
-        mgr.capture(());
+        mgr.capture();
 
         node(&mut d, s1.clone(), &mut mgr, |mut s1| s1.remove_attr("b1"));
-        mgr.capture(());
+        mgr.capture();
 
         node(&mut d, s1, &mut mgr, |mut s1| {
             s1.insert_attr("b1", Delta::new().insert_attr("f1", 20));
         });
-        mgr.capture(());
+        mgr.capture();
 
         #[derive(Debug, Deserialize, PartialEq)]
         struct S1 {
@@ -1759,19 +1761,19 @@ mod test {
             el1.remove_attr("f2"); // { s1: { b1: [{ f1: 8, f2: false }, { f1: 13 }] } }
             txn.commit(&mut mgr);
         }
-        mgr.capture(());
+        mgr.capture();
 
         // { s1: { b1: [{ f1: 8, f2: false }, { f1: 13, f2: false }] } }
         node(&mut doc, el1.clone(), &mut mgr, |mut el1| {
             el1.insert_attr("f2", false)
         });
-        mgr.capture(());
+        mgr.capture();
 
         // { s1: { b1: [{ f1: 8, f2: false }, { f1: 13, f2: true }] } }
         node(&mut doc, el1, &mut mgr, |mut el1| {
             el1.insert_attr("f2", true)
         });
-        mgr.capture(());
+        mgr.capture();
 
         #[derive(Debug, Deserialize, PartialEq)]
         struct S1 {
@@ -1816,17 +1818,17 @@ mod test {
         node(&mut doc, s1.clone(), &mut mgr, |mut s1| {
             s1.remove_attr("f2")
         }); // { s1: { f1: false } }
-        mgr.capture(());
+        mgr.capture();
 
         node(&mut doc, s1.clone(), &mut mgr, |mut s1| {
             s1.insert_attr("f2", "C1".to_string())
         }); // { s1: { f1: false, f2: C1 } }
-        mgr.capture(());
+        mgr.capture();
 
         node(&mut doc, s1, &mut mgr, |mut s1| {
             s1.insert_attr("f2", "C2".to_string())
         }); // { s1: { f1: false, f2: C2 } }
-        mgr.capture(());
+        mgr.capture();
 
         #[derive(Debug, Deserialize, PartialEq)]
         struct S1 {
@@ -1885,7 +1887,7 @@ mod test {
             nest.remove(1, 1); // {r:{s1:{b1:[{b2:[[232291652]]}]}}
             nest.insert(1, -5); // {r:{s1:{b1:[{b2:[[232291652, -5]]}]}}
         });
-        mgr.capture(());
+        mgr.capture();
 
         {
             let mut txn = d.transact_mut();
@@ -1902,7 +1904,7 @@ mod test {
             txn.node_mut(b1_arr).unwrap().insert(1, b1_el1);
             txn.commit(&mut mgr);
         }
-        mgr.capture(());
+        mgr.capture();
 
         #[derive(Debug, Deserialize, PartialEq)]
         struct S1 {
@@ -2002,7 +2004,7 @@ mod test {
         node(&mut d1, "styles", &mut NoReporter, |mut styles| {
             styles.insert_attr(
                 "p",
-                In::Node(Box::new(Delta::new().insert_attr("kind", "number"))),
+                In::Node(Box::new(Delta::new().insert_attr("kind", "number")), None),
             );
         });
         exchange(&mut d1, &mut d2);
@@ -2019,9 +2021,9 @@ mod test {
             txn.commit(&mut mgr);
         }
         undo(&mut mgr, &mut d2);
-        mgr.capture(());
+        mgr.capture();
         node(&mut d2, "styles", &mut mgr, |mut n| {
-            n.insert_attr("q", In::Node(Box::new(Delta::new()))); // clears the redo stack
+            n.insert_attr("q", In::Node(Box::new(Delta::new()), None)); // clears the redo stack
         });
 
         node(&mut d1, "styles", &mut NoReporter, |mut n| {
@@ -2166,7 +2168,7 @@ mod test {
             txn.node_mut("a").unwrap().insert_text(0, "a");
             txn.node_mut("b").unwrap().insert_text(0, "b");
             txn.commit(&mut mgr);
-            mgr.capture(());
+            mgr.capture();
             doc.transact_mut().commit(&mut mgr);
         }
         assert_eq!(mgr.undo_stack().len(), 1);
@@ -2211,7 +2213,7 @@ mod test {
         node(&mut d2, "text", &mut mgr, |mut n| n.insert_text(0, "b"));
         node(&mut d1, "text", &mut mgr, |mut n| n.insert_text(0, "a"));
         drop(d2);
-        mgr.capture(());
+        mgr.capture();
         node(&mut d1, "text", &mut mgr, |mut n| n.insert_text(1, "c"));
         undo(&mut mgr, &mut d1);
         assert_eq!(text(&d1, "text"), "a");
