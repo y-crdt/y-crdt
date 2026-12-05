@@ -1,524 +1,441 @@
-use crate::array::YArray;
-use crate::collection::SharedCollection;
-use crate::js::{Callback, Js};
-use crate::map::YMap;
-use crate::text::YText;
-use crate::transaction::YTransaction;
-use crate::xml_frag::YXmlFragment;
-use crate::ImplicitTransaction;
-use crate::Result;
-use serde::Deserialize;
-use std::iter::FromIterator;
-use std::ops::Deref;
-use wasm_bindgen::prelude::wasm_bindgen;
-use wasm_bindgen::JsValue;
-use yrs::block::ClientID;
-use yrs::types::TYPE_REFS_DOC;
-use yrs::{Doc, OffsetKind, Options};
+use crate::convert::*;
+use crate::report::Report;
+use std::collections::HashMap;
+use wasm_bindgen::prelude::*;
+use yrs::lib0::{Decode, Encode, Encoder};
+use yrs::{
+    Assoc, DefaultFormatter, DeltaOptions, Doc, NodeID, Snapshot, StateVector, StickyIndex,
+    Transaction, TransactionMut, Update, Uuid,
+};
 
-/// A ywasm document type. Documents are most important units of collaborative resources management.
-/// All shared collections live within a scope of their corresponding documents. All updates are
-/// generated on per-document basis (rather than individual shared type). All operations on shared
-/// collections happen via [YTransaction], which lifetime is also bound to a document.
-///
-/// Document manages so-called root types, which are top-level shared types definitions (as opposed
-/// to recursively nested types).
-///
-/// A basic workflow sample:
-///
-/// ```javascript
-/// import YDoc from 'ywasm'
-///
-/// const doc = new YDoc()
-/// const txn = doc.beginTransaction()
-/// try {
-///     const text = txn.getText('name')
-///     text.push(txn, 'hello world')
-///     const output = text.toString(txn)
-///     console.log(output)
-/// } finally {
-///     txn.free()
-/// }
-/// ```
-#[wasm_bindgen]
-#[repr(transparent)]
-pub struct YDoc(pub(crate) Doc);
+pub const ERR_NO_TXN: &str = "no open transaction";
+pub const ERR_TXN_OPEN: &str = "transaction is already open";
+pub const ERR_NO_SUBDOC: &str = "subdocument no longer exists in its parent document";
+pub const ERR_ATTACHED: &str = "document is already a subdocument";
+pub const ERR_DECODE: &str = "can't decode the update";
+pub const ERR_APPLY: &str = "update can't be applied";
+pub const ERR_SNAPSHOT: &str = "document state at this snapshot was garbage collected";
 
-impl Deref for YDoc {
-    type Target = Doc;
-
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
+/// Where the document of a [DocHandle] lives.
+enum DocContainer {
+    Own(Box<Doc>),
+    /// Subdocument found by guid in the document of the parent handle.
+    Sub {
+        parent: *const DocHandle,
+        guid: Uuid,
+    },
+    /// Destroyed subdocument.
+    Detached,
 }
 
-impl From<Doc> for YDoc {
-    fn from(doc: Doc) -> Self {
-        YDoc(doc)
-    }
+/// A document with a slot for its open read-write transaction.
+#[wasm_bindgen(skip_typescript)]
+pub struct DocHandle {
+    txn: Option<TransactionMut<'static>>,
+    doc: DocContainer,
+    /// Nodes with JS listeners mapped onto `OBSERVE`/`DEEP` flags.
+    observed_nodes: HashMap<NodeID, u8>,
 }
 
-#[wasm_bindgen]
-impl YDoc {
-    /// Creates a new ywasm document. If `id` parameter was passed it will be used as this document
-    /// globally unique identifier (it's up to caller to ensure that requirement). Otherwise it will
-    /// be assigned a randomly generated number.
-    #[wasm_bindgen(constructor)]
-    pub fn new(options: &JsValue) -> Result<YDoc> {
-        let js_options = serde_wasm_bindgen::from_value::<Option<DocOptions>>(options.clone())
-            .map_err(|_| JsValue::from_str("invalid document options"))?;
-        let mut options = Options::default();
-        options.offset_kind = OffsetKind::Utf16;
-        if let Some(o) = js_options {
-            o.fill(&mut options);
+impl Drop for DocHandle {
+    fn drop(&mut self) {
+        if let Some(txn) = self.txn.take() {
+            match self.doc {
+                // dropped transaction commits itself
+                DocContainer::Own(_) => drop(txn),
+                // the parent may be gone already: never touch it
+                _ => std::mem::forget(txn),
+            }
         }
+    }
+}
 
-        Ok(Doc::with_options(options).into())
+impl DocHandle {
+    fn with_doc(doc: Doc) -> Self {
+        DocHandle {
+            txn: None,
+            doc: DocContainer::Own(Box::new(doc)),
+            observed_nodes: HashMap::new(),
+        }
     }
 
-    #[wasm_bindgen(getter, js_name = type)]
-    #[inline]
-    pub fn get_type(&self) -> u8 {
-        TYPE_REFS_DOC
+    pub(crate) fn swap(&mut self, parent: *const DocHandle) -> Option<Box<Doc>> {
+        match std::mem::replace(&mut self.doc, DocContainer::Detached) {
+            DocContainer::Own(doc) => {
+                self.doc = DocContainer::Sub {
+                    parent,
+                    guid: doc.guid().clone(),
+                };
+                Some(doc)
+            }
+            sub @ DocContainer::Sub { .. } => {
+                self.doc = sub; // revert
+                None
+            }
+            DocContainer::Detached => None, // already detached
+        }
     }
 
-    /// Checks if a document is a preliminary type. It returns false, if current document
-    /// is already a sub-document of another document.
+    pub(crate) fn doc_ptr(&self) -> Result<*mut Doc> {
+        self.doc.ptr()
+    }
+
+    pub(crate) fn doc(&self) -> Result<&Doc> {
+        // SAFETY: `doc_ptr` resolves a live document; its writes happen only through `self`.
+        Ok(unsafe { &*self.doc_ptr()? })
+    }
+
+    /// The open transaction, re-pointed onto the current address of the document.
+    pub(crate) fn txn_mut(&mut self) -> Result<&mut TransactionMut<'static>> {
+        let doc = self.doc_ptr()?;
+        let txn = self.txn.as_mut().ok_or_else(|| err(ERR_NO_TXN))?;
+        // SAFETY: Transaction is repr(C) with `doc: &mut Doc` as its first field.
+        unsafe { *(txn as *mut TransactionMut<'static> as *mut *mut Doc) = doc };
+        Ok(txn)
+    }
+
+    /// Runs `f` over the open transaction or a temporary read-only one.
+    pub(crate) fn read<R>(&mut self, f: impl FnOnce(&Transaction<&Doc>) -> R) -> Result<R> {
+        if self.txn.is_some() {
+            Ok(f(self.txn_mut()?.as_readonly()))
+        } else {
+            Ok(f(&self.doc()?.transact()))
+        }
+    }
+
+    fn read_node<R>(
+        &mut self,
+        id: JsValue,
+        f: impl FnOnce(yrs::NodeRef<&Transaction<&Doc>>) -> R,
+    ) -> Result<Option<R>> {
+        let id = node_id_from_js(&id)?;
+        self.read(|txn| txn.node(id).map(f))
+    }
+}
+
+fn update(bytes: &[u8], v2: bool) -> Result<Update> {
+    let update = if v2 {
+        Update::decode_v2(bytes)
+    } else {
+        Update::decode_v1(bytes)
+    };
+    update.map_err(|_| err(ERR_DECODE))
+}
+
+#[wasm_bindgen]
+impl DocHandle {
+    #[wasm_bindgen(constructor)]
+    pub fn new(options: JsValue) -> Result<DocHandle> {
+        Ok(Self::with_doc(Doc::with_options(options_from_js(&options))))
+    }
+
+    /// Handle of a subdocument `guid` of the `parent` document.
+    pub fn subdoc(parent: &DocHandle, guid: String) -> DocHandle {
+        DocHandle {
+            txn: None,
+            doc: DocContainer::Sub {
+                parent: parent as *const DocHandle,
+                guid: guid.into(),
+            },
+            observed_nodes: HashMap::new(),
+        }
+    }
+
+    /// Invalidates the handle of a destroyed subdocument.
+    pub fn detach(&mut self) {
+        if let DocContainer::Sub { .. } = self.doc {
+            std::mem::forget(self.txn.take());
+            self.doc = DocContainer::Detached;
+        }
+    }
+
+    #[wasm_bindgen(getter, js_name = clientID)]
+    pub fn client_id(&self) -> Result<f64> {
+        Ok(self.doc()?.client_id().get() as f64)
+    }
+
     #[wasm_bindgen(getter)]
-    #[inline]
-    pub fn prelim(&self) -> bool {
-        self.0.parent_doc().is_none()
+    pub fn guid(&self) -> Result<String> {
+        Ok(self.doc()?.guid().to_string())
     }
 
-    /// Returns a parent document of this document or null if current document is not sub-document.
-    #[wasm_bindgen(getter, js_name = parentDoc)]
-    pub fn parent_doc(&self) -> Option<YDoc> {
-        let doc = self.0.parent_doc()?;
-        Some(YDoc(doc))
-    }
-
-    /// Gets unique peer identifier of this `YDoc` instance.
     #[wasm_bindgen(getter)]
-    pub fn id(&self) -> f64 {
-        self.client_id().get() as f64
+    pub fn collectionid(&self) -> Result<Option<String>> {
+        Ok(self.doc()?.collection_id().map(|c| c.to_string()))
     }
 
-    /// Gets globally unique identifier of this `YDoc` instance.
     #[wasm_bindgen(getter)]
-    pub fn guid(&self) -> String {
-        self.0.guid().to_string()
-    }
-
-    #[wasm_bindgen(getter, js_name = shouldLoad)]
-    pub fn should_load(&self) -> bool {
-        self.0.should_load()
+    pub fn gc(&self) -> Result<bool> {
+        Ok(!self.doc()?.skip_gc())
     }
 
     #[wasm_bindgen(getter, js_name = autoLoad)]
-    pub fn auto_load(&self) -> bool {
-        self.0.auto_load()
+    pub fn auto_load(&self) -> Result<bool> {
+        Ok(self.doc()?.auto_load())
     }
 
-    /// Returns a new transaction for this document. Ywasm shared data types execute their
-    /// operations in a context of a given transaction. Each document can have only one active
-    /// transaction at the time - subsequent attempts will cause exception to be thrown.
-    ///
-    /// Transactions started with `doc.beginTransaction` can be released using `transaction.free`
-    /// method.
-    ///
-    /// Example:
-    ///
-    /// ```javascript
-    /// import YDoc from 'ywasm'
-    ///
-    /// // helper function used to simplify transaction
-    /// // create/release cycle
-    /// YDoc.prototype.transact = callback => {
-    ///     const txn = this.transaction()
-    ///     try {
-    ///         return callback(txn)
-    ///     } finally {
-    ///         txn.free()
-    ///     }
-    /// }
-    ///
-    /// const doc = new YDoc()
-    /// const text = doc.getText('name')
-    /// doc.transact(txn => text.insert(txn, 0, 'hello world'))
-    /// ```
-    #[wasm_bindgen(js_name = beginTransaction)]
-    pub fn transaction(&self, origin: JsValue) -> YTransaction {
-        if origin.is_undefined() {
-            YTransaction::from(self.transact_mut())
+    #[wasm_bindgen(getter, js_name = shouldLoad)]
+    pub fn should_load(&self) -> Result<bool> {
+        Ok(self.doc()?.should_load())
+    }
+
+    #[wasm_bindgen(js_name = openTransaction)]
+    pub fn open_transaction(&mut self) -> Result<()> {
+        if self.txn.is_some() {
+            return Err(err(ERR_TXN_OPEN));
+        }
+        // SAFETY: the transaction is dropped before the document (see `Drop`, `commit`).
+        let doc: &'static mut Doc = unsafe { &mut *self.doc_ptr()? };
+        self.txn = Some(doc.transact_mut());
+        Ok(())
+    }
+
+    /// Commits the open transaction and returns the report of its changes (see [Report]).
+    pub fn commit(&mut self, flags: u32) -> Result<JsValue> {
+        if self.txn.is_none() {
+            return Err(err(ERR_NO_TXN));
+        }
+        if let Err(e) = self.txn_mut() {
+            std::mem::forget(self.txn.take()); // its document is gone
+            return Err(e);
+        }
+        let txn = self.txn.take().unwrap();
+        let mut report = Report::new(flags, &self.observed_nodes);
+        txn.commit(&mut report);
+        Ok(report.into_js())
+    }
+
+    /// Sets listener flags (`OBSERVE`, `DEEP`) of a node. `0` stops watching it.
+    pub fn watch(&mut self, id: JsValue, flags: u8) -> Result<()> {
+        let id = node_id_from_js(&id)?;
+        if flags == 0 {
+            self.observed_nodes.remove(&id);
         } else {
-            YTransaction::from(self.transact_mut_with(Js::from(origin)))
-        }
-    }
-
-    /// Returns a `YText` shared data type, that's accessible for subsequent accesses using given
-    /// `name`.
-    ///
-    /// If there was no instance with this name before, it will be created and then returned.
-    ///
-    /// If there was an instance with this name, but it was of different type, it will be projected
-    /// onto `YText` instance.
-    #[wasm_bindgen(js_name = getText)]
-    pub fn get_text(&self, name: &str) -> YText {
-        let shared_ref = self.get_or_insert_text(name);
-        YText(SharedCollection::integrated(shared_ref, self.0.clone()))
-    }
-
-    /// Returns a `YArray` shared data type, that's accessible for subsequent accesses using given
-    /// `name`.
-    ///
-    /// If there was no instance with this name before, it will be created and then returned.
-    ///
-    /// If there was an instance with this name, but it was of different type, it will be projected
-    /// onto `YArray` instance.
-    #[wasm_bindgen(js_name = getArray)]
-    pub fn get_array(&self, name: &str) -> YArray {
-        let shared_ref = self.get_or_insert_array(name);
-        YArray(SharedCollection::integrated(shared_ref, self.0.clone()))
-    }
-
-    /// Returns a `YMap` shared data type, that's accessible for subsequent accesses using given
-    /// `name`.
-    ///
-    /// If there was no instance with this name before, it will be created and then returned.
-    ///
-    /// If there was an instance with this name, but it was of different type, it will be projected
-    /// onto `YMap` instance.
-    #[wasm_bindgen(js_name = getMap)]
-    pub fn get_map(&self, name: &str) -> YMap {
-        let shared_ref = self.get_or_insert_map(name);
-        YMap(SharedCollection::integrated(shared_ref, self.0.clone()))
-    }
-
-    /// Returns a `YXmlFragment` shared data type, that's accessible for subsequent accesses using
-    /// given `name`.
-    ///
-    /// If there was no instance with this name before, it will be created and then returned.
-    ///
-    /// If there was an instance with this name, but it was of different type, it will be projected
-    /// onto `YXmlFragment` instance.
-    #[wasm_bindgen(js_name = getXmlFragment)]
-    pub fn get_xml_fragment(&self, name: &str) -> YXmlFragment {
-        let shared_ref = self.get_or_insert_xml_fragment(name);
-        YXmlFragment(SharedCollection::integrated(shared_ref, self.0.clone()))
-    }
-
-    #[wasm_bindgen(js_name = on)]
-    pub fn on(&self, event: &str, callback: js_sys::Function) -> Result<()> {
-        let abi = callback.subscription_key();
-        let result = match event {
-            "update" => self.observe_update_v1(abi, move |txn, e| {
-                let update = js_sys::Uint8Array::from(e.update.as_slice());
-                let txn: JsValue = YTransaction::from_ref(txn).into();
-                callback.call2(&JsValue::UNDEFINED, &update, &txn).unwrap();
-            }),
-            "updateV2" => self.observe_update_v2(abi, move |txn, e| {
-                let update = js_sys::Uint8Array::from(e.update.as_slice());
-                let txn: JsValue = YTransaction::from_ref(txn).into();
-                callback.call2(&JsValue::UNDEFINED, &update, &txn).unwrap();
-            }),
-            "subdocs" => self.observe_subdocs(abi, move |txn, e| {
-                let event: JsValue = YSubdocsEvent::new(e).into();
-                let txn: JsValue = YTransaction::from_ref(txn).into();
-                callback.call2(&JsValue::UNDEFINED, &event, &txn).unwrap();
-            }),
-            "destroy" => self.observe_destroy(abi, move |txn, e| {
-                let event: JsValue = YDoc::from(e.clone()).into();
-                let txn: JsValue = YTransaction::from_ref(txn).into();
-                callback.call2(&JsValue::UNDEFINED, &event, &txn).unwrap();
-            }),
-            "afterTransaction" => self.observe_after_transaction(abi, move |txn| {
-                let txn: JsValue = YTransaction::from_ref(txn).into();
-                callback.call1(&JsValue::UNDEFINED, &txn).unwrap();
-            }),
-            "cleanup" => self.observe_transaction_cleanup(abi, move |txn, _| {
-                let txn = YTransaction::from_ref(txn).into();
-                callback.call1(&JsValue::UNDEFINED, &txn).unwrap();
-            }),
-            other => {
-                return Err(JsValue::from_str(&format!("unknown event: '{}'", other)).into());
-            }
-        };
-        result.map_err(|_| JsValue::from_str(crate::js::errors::ANOTHER_TX))?;
-        Ok(())
-    }
-
-    #[wasm_bindgen(js_name = off)]
-    pub fn off(&self, event: &str, callback: js_sys::Function) -> Result<bool> {
-        let abi = callback.subscription_key();
-        let result = match event {
-            "update" => self.unobserve_update_v1(abi),
-            "updateV2" => self.unobserve_update_v2(abi),
-            "subdocs" => self.unobserve_subdocs(abi),
-            "destroy" => self.unobserve_destroy(abi),
-            "afterTransaction" => self.unobserve_after_transaction(abi),
-            "cleanup" => self.unobserve_transaction_cleanup(abi),
-            other => {
-                return Err(JsValue::from_str(&format!("unknown event: '{}'", other)).into());
-            }
-        };
-        result.map_err(|_| JsValue::from_str(crate::js::errors::ANOTHER_TX))
-    }
-
-    /// Notify the parent document that you request to load data into this subdocument
-    /// (if it is a subdocument).
-    #[wasm_bindgen(js_name = load)]
-    pub fn load(&self, parent_txn: &ImplicitTransaction) -> Result<()> {
-        match YTransaction::from_implicit_mut(parent_txn)? {
-            Some(mut parent_txn) => {
-                self.0.load(parent_txn.as_mut()?);
-            }
-            None => {
-                let parent_doc = if let Some(parent_doc) = self.0.parent_doc() {
-                    parent_doc
-                } else {
-                    return Ok(());
-                };
-                let mut parent_txn = parent_doc.transact_mut();
-                self.0.load(&mut parent_txn);
-            }
+            self.observed_nodes.insert(id, flags);
         }
         Ok(())
     }
 
-    /// Emit `onDestroy` event and unregister all event handlers.
-    #[wasm_bindgen(js_name = destroy)]
-    pub fn destroy(&self, parent_txn: &ImplicitTransaction) -> Result<()> {
-        match YTransaction::from_implicit_mut(parent_txn)? {
-            Some(mut parent_txn) => {
-                self.0.destroy(Some(parent_txn.as_mut()?));
+    pub fn len(&mut self, id: JsValue) -> Result<u32> {
+        Ok(self.read_node(id, |n| n.len())?.unwrap_or(0))
+    }
+
+    #[wasm_bindgen(js_name = attrLen)]
+    pub fn attr_len(&mut self, id: JsValue) -> Result<u32> {
+        Ok(self.read_node(id, |n| n.attr_len())?.unwrap_or(0))
+    }
+
+    pub fn name(&mut self, id: JsValue) -> Result<Option<String>> {
+        Ok(self
+            .read_node(id, |n| n.name().map(|n| n.to_string()))?
+            .flatten())
+    }
+
+    /// Parent node id or `null`.
+    pub fn parent(&mut self, id: JsValue) -> Result<JsValue> {
+        let parent = self.read_node(id, |n| n.parent())?.flatten();
+        Ok(parent.map_or(JsValue::NULL, |p| node_id_to_js(&p)))
+    }
+
+    /// Child at `index` or `undefined`.
+    pub fn get(&mut self, id: JsValue, index: u32) -> Result<JsValue> {
+        let value = self.read_node(id, |n| n.get(index))?.flatten();
+        Ok(value.map_or(JsValue::UNDEFINED, |v| out_to_js(&v)))
+    }
+
+    /// Attribute value or `undefined`.
+    pub fn attr(&mut self, id: JsValue, key: String) -> Result<JsValue> {
+        let value = self.read_node(id, |n| n.attr(&key))?.flatten();
+        Ok(value.map_or(JsValue::UNDEFINED, |v| out_to_js(&v)))
+    }
+
+    #[wasm_bindgen(js_name = hasAttr)]
+    pub fn has_attr(&mut self, id: JsValue, key: String) -> Result<bool> {
+        Ok(self
+            .read_node(id, |n| n.contains_attr(&key))?
+            .unwrap_or(false))
+    }
+
+    /// All attributes as a plain object.
+    pub fn attrs(&mut self, id: JsValue) -> Result<JsValue> {
+        let obj = object();
+        self.read_node(id, |n| {
+            for (key, value) in n.attrs() {
+                set(&obj, key, &out_to_js(&value));
             }
-            None => {
-                let parent_doc = self.0.parent_doc();
-                let mut parent_txn = parent_doc.as_ref().map(|doc| doc.transact_mut());
-                self.0.destroy(parent_txn.as_mut());
-            }
+        })?;
+        Ok(obj)
+    }
+
+    pub fn delta(&mut self, id: JsValue, deep: bool) -> Result<JsValue> {
+        let delta = self.read_node(id, |n| {
+            let opts = DeltaOptions {
+                deep,
+                ..Default::default()
+            };
+            n.delta(&opts)
+        })?;
+        Ok(delta_to_js(&delta.unwrap_or_default()))
+    }
+
+    /// Path from the document root: root name followed by keys and indexes.
+    pub fn path(&mut self, id: JsValue) -> Result<JsValue> {
+        let path = self.read_node(id, |n| n.path())?.unwrap_or_default();
+        Ok(array(path.iter().map(|s| match s {
+            yrs::node::PathSegment::Key(k) => JsValue::from_str(k),
+            yrs::node::PathSegment::Index(i) => JsValue::from(*i),
+        })))
+    }
+
+    /// Applies a delta, in which nodes can carry a `bind` index below `binds`. Returns ids of
+    /// the inserted ones by that index (`undefined` if not inserted), unless `binds` is 0.
+    #[wasm_bindgen(js_name = nodeApplyDelta)]
+    pub fn node_apply_delta(&mut self, id: JsValue, delta: JsValue, binds: u32) -> Result<JsValue> {
+        let id = node_id_from_js(&id)?;
+        let parent = self as *const DocHandle;
+        let mut ids = vec![NO_ID; binds as usize];
+        let mut slots: Vec<_> = ids.iter_mut().map(Some).collect();
+        let delta = delta_from_js(&delta, parent, &mut slots)?;
+        // missing or deleted nodes ignore changes, like deleted types in yjs
+        if let Some(mut node) = self.txn_mut()?.node_mut(id) {
+            node.apply_delta(delta);
         }
+        if ids.is_empty() {
+            return Ok(JsValue::UNDEFINED);
+        }
+        let ids = ids.iter().map(|id| match *id {
+            NO_ID => JsValue::UNDEFINED,
+            id => id_to_js(&id),
+        });
+        Ok(array(ids))
+    }
+
+    #[wasm_bindgen(js_name = applyUpdate)]
+    pub fn apply_update(&mut self, bytes: &[u8], v2: bool) -> Result<()> {
+        let update = update(bytes, v2)?;
+        self.txn_mut()?
+            .apply_update(update)
+            .map_err(|_| err(ERR_APPLY))
+    }
+
+    #[wasm_bindgen(js_name = encodeStateAsUpdate)]
+    pub fn encode_state_as_update(&mut self, sv: Option<Vec<u8>>, v2: bool) -> Result<Vec<u8>> {
+        let sv = match sv {
+            Some(sv) if !sv.is_empty() => {
+                StateVector::decode_v1(&sv).map_err(|_| err(ERR_DECODE))?
+            }
+            _ => StateVector::default(),
+        };
+        self.read(|txn| {
+            if v2 {
+                txn.encode_state_as_update_v2(&sv)
+            } else {
+                txn.encode_state_as_update_v1(&sv)
+            }
+        })
+    }
+
+    #[wasm_bindgen(js_name = encodeStateVector)]
+    pub fn encode_state_vector(&mut self) -> Result<Vec<u8>> {
+        self.read(|txn| txn.state_vector().encode_v1())
+    }
+
+    /// lib0 v1 encoded snapshot of the document.
+    pub fn snapshot(&mut self) -> Result<Vec<u8>> {
+        self.read(|txn| txn.snapshot().encode_v1())
+    }
+
+    #[wasm_bindgen(js_name = encodeStateFromSnapshot)]
+    pub fn encode_state_from_snapshot(&mut self, snapshot: &[u8], v2: bool) -> Result<Vec<u8>> {
+        let snapshot = Snapshot::decode_v1(snapshot).map_err(|_| err(ERR_DECODE))?;
+        self.read(|txn| {
+            let result = if v2 {
+                let mut encoder = yrs::lib0::EncoderV2::new();
+                txn.encode_state_from_snapshot(&snapshot, &mut encoder)
+                    .map(|_| encoder.to_vec())
+            } else {
+                let mut encoder = yrs::lib0::EncoderV1::new();
+                txn.encode_state_from_snapshot(&snapshot, &mut encoder)
+                    .map(|_| encoder.to_vec())
+            };
+            result.map_err(|_| err(ERR_SNAPSHOT))
+        })?
+    }
+
+    #[wasm_bindgen(js_name = rootNames)]
+    pub fn root_names(&mut self) -> Result<Vec<String>> {
+        self.read(|txn| txn.root_refs().map(|(name, _)| name.to_string()).collect())
+    }
+
+    /// Requests this subdocument to be loaded within the `parent` transaction.
+    pub fn load(&mut self, parent: &mut DocHandle) -> Result<()> {
+        let doc = self.doc_ptr()?;
+        let txn = parent.txn_mut()?;
+        // SAFETY: `load` only flags the subdoc, it doesn't touch the parent's subdocs map.
+        unsafe { (*doc).load(txn) };
         Ok(())
     }
 
-    /// Returns a list of sub-documents existings within the scope of this document.
-    #[wasm_bindgen(js_name = getSubdocs)]
-    pub fn subdocs(&self, txn: &ImplicitTransaction) -> Result<js_sys::Array> {
-        match YTransaction::from_implicit(&txn)? {
-            Some(txn) => {
-                let iter = txn.subdocs().map(|doc| {
-                    let js: JsValue = YDoc(doc.clone()).into();
-                    js
-                });
-                Ok(js_sys::Array::from_iter(iter))
-            }
-            None => {
-                let txn = self
-                    .0
-                    .try_transact()
-                    .map_err(|_| JsValue::from_str(crate::js::errors::ANOTHER_RW_TX))?;
-                let iter = txn.subdocs().map(|doc| {
-                    let js: JsValue = YDoc(doc.clone()).into();
-                    js
-                });
-                Ok(js_sys::Array::from_iter(iter))
-            }
-        }
+    /// Destroys this subdocument within the `parent` transaction and detaches the handle.
+    #[wasm_bindgen(js_name = destroySubdoc)]
+    pub fn destroy_subdoc(&mut self, parent: &mut DocHandle) -> Result<()> {
+        let doc = self.doc_ptr()?;
+        let txn = parent.txn_mut()?;
+        // SAFETY: `destroy` replaces (drops) the subdoc in the parent's map as its last access to it.
+        unsafe { (*doc).destroy(Some(txn)) };
+        self.detach();
+        Ok(())
     }
 
-    /// Returns a list of unique identifiers of the sub-documents existings within the scope of
-    /// this document.
-    #[wasm_bindgen(js_name = getSubdocGuids)]
-    pub fn subdoc_guids(&self, txn: &ImplicitTransaction) -> Result<js_sys::Set> {
-        let doc = &self.0;
-        let guids = match YTransaction::from_implicit(&txn)? {
-            Some(txn) => {
-                let values = txn.subdoc_guids().map(|id| JsValue::from_str(id.as_ref()));
-                js_sys::Array::from_iter(values)
-            }
-            None => {
-                let txn = doc
-                    .try_transact()
-                    .map_err(|_| JsValue::from_str(crate::js::errors::ANOTHER_RW_TX))?;
-                let values = txn.subdoc_guids().map(|id| JsValue::from_str(id.as_ref()));
-                js_sys::Array::from_iter(values)
-            }
+    /// Relative position JSON (`{item|type|tname, assoc}`) of an `index` within a node.
+    #[wasm_bindgen(js_name = stickyIndex)]
+    pub fn sticky_index(&mut self, id: JsValue, index: u32, assoc: i32) -> Result<JsValue> {
+        let assoc = if assoc < 0 {
+            Assoc::Before
+        } else {
+            Assoc::After
         };
-        Ok(js_sys::Set::new(&guids))
+        let node = node_id_from_js(&id)?;
+        let pos = self.read(|txn| match txn.node(node.clone()) {
+            // like yjs, positions past the content stick to the node (yrs returns `None`)
+            Some(n) => n
+                .sticky_index(index, assoc)
+                .or_else(|| Some(StickyIndex::from_type(node, assoc))),
+            // root which was never written to is empty
+            None if matches!(node, NodeID::Root(_)) => Some(StickyIndex::from_type(node, assoc)),
+            None => None,
+        })?;
+        Ok(pos.map_or(JsValue::UNDEFINED, |p| sticky_to_js(&p)))
     }
 
-    /// Returns a list of all root-level replicated collections, together with their types.
-    /// These collections can then be accessed via `getMap`/`getText` etc. methods.
-    ///
-    /// Example:
-    /// ```js
-    /// import * as Y from 'ywasm'
-    ///
-    /// const doc = new Y.YDoc()
-    /// const ymap = doc.getMap('a')
-    /// const yarray = doc.getArray('b')
-    /// const ytext = doc.getText('c')
-    /// const yxml = doc.getXmlFragment('d')
-    ///
-    /// const roots = doc.roots() // [['a',ymap], ['b',yarray], ['c',ytext], ['d',yxml]]
-    /// ```
-    #[wasm_bindgen(js_name = roots)]
-    pub fn roots(&self, txn: &ImplicitTransaction) -> Result<js_sys::Array> {
-        let doc = &self.0;
-        match YTransaction::from_implicit(&txn)? {
-            Some(txn) => {
-                let values = txn.root_refs().map(|(k, v)| {
-                    js_sys::Array::from_iter([JsValue::from_str(k), Js::from_value(&v, doc).into()])
-                });
-                Ok(js_sys::Array::from_iter(values))
+    /// Resolves relative position JSON into `{id, index, assoc}` or `undefined`.
+    #[wasm_bindgen(js_name = stickyOffset)]
+    pub fn sticky_offset(&mut self, pos: JsValue, follow: bool) -> Result<JsValue> {
+        let pos = sticky_from_js(&pos)?;
+        let offset = self.read(|txn| {
+            let offset = pos.get_offset_fmt(txn, follow, &DefaultFormatter)?;
+            let obj = object();
+            set(&obj, "id", &node_id_to_js(&offset.branch.id()));
+            set(&obj, "index", &JsValue::from(offset.index));
+            set(&obj, "assoc", &JsValue::from(offset.assoc as i8));
+            Some(obj)
+        })?;
+        Ok(offset.unwrap_or(JsValue::UNDEFINED))
+    }
+}
+
+impl DocContainer {
+    /// Resolves the current address of the document (subdocs move when their parent rehashes).
+    fn ptr(&self) -> Result<*mut Doc> {
+        match self {
+            DocContainer::Own(doc) => Ok(&**doc as *const Doc as *mut Doc),
+            DocContainer::Sub { parent, guid } => {
+                // SAFETY: JS keeps a parent handle alive as long as its subdocuments.
+                let parent = unsafe { &mut *(**parent).doc_ptr()? };
+                let doc = parent.subdocs_mut().find(|d| d.guid() == guid);
+                doc.map(|d| d as *mut Doc).ok_or_else(|| err(ERR_NO_SUBDOC))
             }
-            None => {
-                let txn = doc
-                    .try_transact()
-                    .map_err(|_| JsValue::from_str(crate::js::errors::ANOTHER_RW_TX))?;
-                let values = txn.root_refs().map(|(k, v)| {
-                    js_sys::Array::from_iter([JsValue::from_str(k), Js::from_value(&v, doc).into()])
-                });
-                Ok(js_sys::Array::from_iter(values))
-            }
-        }
-    }
-
-    /// Evaluates a JSON path expression (see: https://en.wikipedia.org/wiki/JSONPath) on
-    /// the document and returns an array of values matching that query.
-    ///
-    /// Currently, this method supports the following syntax:
-    /// - `$` - root object
-    /// - `@` - current object
-    /// - `.field` or `['field']` - member accessor
-    /// - `[1]` - array index (also supports negative indices)
-    /// - `.*` or `[*]` - wildcard (matches all members of an object or array)
-    /// - `..` - recursive descent (matches all descendants not only direct children)
-    /// - `[start:end:step]` - array slice operator (requires positive integer arguments)
-    /// - `['a', 'b', 'c']` - union operator (returns an array of values for each query)
-    /// - `[1, -1, 3]` - multiple indices operator (returns an array of values for each index)
-    ///
-    /// At the moment, JSON Path does not support filter predicates.
-    #[wasm_bindgen(js_name = selectAll)]
-    pub fn select_all(&self, json_path: &str) -> Result<js_sys::Array> {
-        let txn = self.transaction(JsValue::UNDEFINED);
-        txn.select_all(json_path)
-    }
-
-    /// Evaluates a JSON path expression (see: https://en.wikipedia.org/wiki/JSONPath) on
-    /// the document and returns first value matching that query.
-    ///
-    /// Currently, this method supports the following syntax:
-    /// - `$` - root object
-    /// - `@` - current object
-    /// - `.field` or `['field']` - member accessor
-    /// - `[1]` - array index (also supports negative indices)
-    /// - `.*` or `[*]` - wildcard (matches all members of an object or array)
-    /// - `..` - recursive descent (matches all descendants not only direct children)
-    /// - `[start:end:step]` - array slice operator (requires positive integer arguments)
-    /// - `['a', 'b', 'c']` - union operator (returns an array of values for each query)
-    /// - `[1, -1, 3]` - multiple indices operator (returns an array of values for each index)
-    ///
-    /// At the moment, JSON Path does not support filter predicates.
-    #[wasm_bindgen(js_name = selectOne)]
-    pub fn select_one(&self, json_path: &str) -> Result<JsValue> {
-        let txn = self.transaction(JsValue::UNDEFINED);
-        txn.select_one(json_path)
-    }
-}
-
-#[wasm_bindgen]
-pub struct YSubdocsEvent {
-    added: js_sys::Array,
-    removed: js_sys::Array,
-    loaded: js_sys::Array,
-}
-
-#[wasm_bindgen]
-impl YSubdocsEvent {
-    fn new(e: &yrs::SubdocsEvent) -> Self {
-        let added = js_sys::Array::from_iter(e.added().map(|doc| {
-            let js: JsValue = YDoc::from(doc.clone()).into();
-            js
-        }));
-        let removed = js_sys::Array::from_iter(e.removed().map(|doc| {
-            let js: JsValue = YDoc::from(doc.clone()).into();
-            js
-        }));
-        let loaded = js_sys::Array::from_iter(e.loaded().map(|doc| {
-            let js: JsValue = YDoc::from(doc.clone()).into();
-            js
-        }));
-        YSubdocsEvent {
-            added,
-            removed,
-            loaded,
-        }
-    }
-
-    #[wasm_bindgen(getter)]
-    pub fn added(&self) -> js_sys::Array {
-        self.added.clone()
-    }
-
-    #[wasm_bindgen(getter)]
-    pub fn removed(&self) -> js_sys::Array {
-        self.removed.clone()
-    }
-
-    #[wasm_bindgen(getter)]
-    pub fn loaded(&self) -> js_sys::Array {
-        self.loaded.clone()
-    }
-}
-
-#[derive(Deserialize)]
-pub struct DocOptions {
-    #[serde(alias = "clientID", default)]
-    pub client_id: Option<u64>,
-
-    #[serde(alias = "guid", default)]
-    pub guid: Option<String>,
-
-    #[serde(alias = "collectionid", default)]
-    pub collection_id: Option<String>,
-
-    #[serde(alias = "gc", default)]
-    pub gc: Option<bool>,
-
-    #[serde(alias = "autoLoad", default)]
-    pub auto_load: Option<bool>,
-
-    #[serde(alias = "shouldLoad", default)]
-    pub should_load: Option<bool>,
-
-    #[serde(alias = "isSuggestionDoc", default)]
-    pub is_suggestion_doc: Option<bool>,
-}
-
-impl DocOptions {
-    fn fill(self, options: &mut Options) {
-        if let Some(value) = self.client_id {
-            options.client_id = ClientID::new(value);
-        }
-        if let Some(value) = self.guid {
-            options.guid = value.into();
-        }
-        if let Some(value) = self.collection_id {
-            options.collection_id = Some(value.into());
-        }
-        if let Some(value) = self.gc {
-            options.skip_gc = !value;
-        }
-        if let Some(value) = self.auto_load {
-            options.auto_load = value;
-        }
-        if let Some(value) = self.should_load {
-            options.should_load = value;
-        }
-        if let Some(value) = self.is_suggestion_doc {
-            options.cleanup_formatting = !value;
+            DocContainer::Detached => Err(err(ERR_NO_SUBDOC)),
         }
     }
 }

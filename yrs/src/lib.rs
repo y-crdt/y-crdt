@@ -325,7 +325,7 @@
 //!
 //! // perform changes locally
 //! push_text(&mut local, local_client_id, "hello ", &mut mgr);
-//! mgr.capture(()); // prevent previous and next operation to be treated by Undo manager as one batch
+//! mgr.capture(); // prevent previous and next operation to be treated by Undo manager as one batch
 //! push_text(&mut local, local_client_id, "world", &mut mgr);
 //! assert_eq!(read_text(&local), "hello world");
 //!

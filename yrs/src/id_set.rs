@@ -48,6 +48,23 @@ impl IdRanges<()> {
         true
     }
 
+    /// Check if current [IdRange] shares at least one element with `other`.
+    pub fn overlaps(&self, other: &Self) -> bool {
+        let (a, b) = (self.as_slice(), other.as_slice());
+        let (mut i, mut j) = (0, 0);
+        while i < a.len() && j < b.len() {
+            let (x, y) = (&a[i].0, &b[j].0);
+            if x.end <= y.start {
+                i += 1;
+            } else if y.end <= x.start {
+                j += 1;
+            } else {
+                return true;
+            }
+        }
+        false
+    }
+
     fn is_range_covered(range: &Range<u32>, other: &Self) -> bool {
         if range.is_empty() {
             return true;
@@ -331,6 +348,20 @@ impl IdSet {
         Self(self.0.intersect(&other.0))
     }
 
+    /// Checks if any id is contained in both this set and `other`.
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.0
+            .iter()
+            .any(|(client, ranges)| other.0.get(client).is_some_and(|o| ranges.overlaps(o)))
+    }
+
+    /// Checks if all ids of this set are contained in `other`.
+    pub fn subset_of(&self, other: &Self) -> bool {
+        self.0.iter().all(|(client, ranges)| {
+            ranges.is_empty() || other.0.get(client).is_some_and(|o| ranges.subset_of(o))
+        })
+    }
+
     /// Remove a given range of elements from the current [IdSet]. If the client's [IdRange]
     /// becomes empty as a result, the client entry is dropped from the set entirely.
     pub fn remove_range(&mut self, range: &BlockRange) {
@@ -408,7 +439,8 @@ impl IdSet {
 impl Encode for IdSet {
     fn encode<E: Encoder>(&self, encoder: &mut E) {
         encoder.write_var(self.0.len() as u32);
-        for (&client_id, block) in self.0.iter() {
+        // highest client first, like yjs `writeIdSet`
+        for (&client_id, block) in self.0.clients().iter().rev() {
             encoder.reset_ds_cur_val();
             encoder.write_var(client_id.get());
             block.encode(encoder);
@@ -963,6 +995,38 @@ pub(crate) mod test {
         assert!(!id_range([1..2, 3..4]).subset_of(&id_range([1..3])));
         assert!(!id_range([1..2, 3..6]).subset_of(&id_range([1..2, 3..5])));
         assert!(!id_range([1..2, 3..6]).subset_of(&id_range([1..2, 4..7])));
+    }
+
+    #[test]
+    fn id_range_overlaps() {
+        assert!(id_range([1..3]).overlaps(&id_range([2..4])));
+        assert!(id_range([1..2, 5..8]).overlaps(&id_range([0..1, 3..4, 7..9])));
+        assert!(id_range([0..10]).overlaps(&id_range([4..5])));
+
+        assert!(!id_range([1..2]).overlaps(&id_range([2..3])));
+        assert!(!id_range([1..2, 5..6]).overlaps(&id_range([0..1, 2..5, 6..9])));
+        assert!(!id_range([1..2]).overlaps(&IdRange::default()));
+    }
+
+    #[test]
+    fn id_set_overlaps() {
+        let (a, b) = (ClientID::new(1), ClientID::new(2));
+        let set = IdSet::from_iter([(a, [0..3, 5..8])]);
+        assert!(set.overlaps(&IdSet::from_iter([(a, [7..9]), (b, [0..1])])));
+        assert!(!set.overlaps(&IdSet::from_iter([(a, [3..5]), (b, [0..8])])));
+        assert!(!set.overlaps(&IdSet::new()));
+        assert!(!IdSet::new().overlaps(&set));
+    }
+
+    #[test]
+    fn id_set_subset_of() {
+        let (a, b) = (ClientID::new(1), ClientID::new(2));
+        let set = IdSet::from_iter([(a, [0..3, 5..8]), (b, [0..2, 4..6])]);
+        assert!(set.subset_of(&set));
+        assert!(IdSet::from_iter([(a, [1..2, 5..8])]).subset_of(&set));
+        assert!(IdSet::new().subset_of(&set));
+        assert!(!IdSet::from_iter([(a, [2..4])]).subset_of(&set));
+        assert!(!set.subset_of(&IdSet::from_iter([(a, [0..8])])));
     }
 
     #[test]
