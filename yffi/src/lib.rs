@@ -1064,9 +1064,9 @@ unsafe fn to_op(op: YDeltaOp, outs: &mut Outs) -> Option<Op<In<'static>>> {
             attribution,
         },
         Y_OP_INSERT => {
-            let mut items = Vec::with_capacity(op.value.len as usize);
-            let mut ptr = op.value.items.items;
-            for _ in 0..op.value.len {
+            let YItems { items: mut ptr, len } = op.value.items;
+            let mut items = Vec::with_capacity(len as usize);
+            for _ in 0..len {
                 items.push(to_in(ptr.read(), outs)?);
                 ptr = ptr.offset(1);
             }
