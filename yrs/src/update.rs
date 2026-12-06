@@ -14,7 +14,7 @@ use crate::updates::encoder::{Encode, Encoder};
 use crate::utils::client_hasher::ClientHasher;
 use crate::{StateVector, ID};
 use smallvec::SmallVec;
-use std::cmp::Ordering;
+use std::cmp::Reverse;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::hash::BuildHasherDefault;
@@ -688,27 +688,14 @@ impl Update {
             {
                 lazy_struct_decoders
                     .retain(|lazy_struct_decoder| lazy_struct_decoder.current().is_some());
-                // sort
+                // Higher clients first, then lower clocks, a Skip last. An Item and a GC block at
+                // the same ID tie: the loop below skips whatever the written block covers.
                 lazy_struct_decoders
                     .make_contiguous()
-                    .sort_by(|dec1, dec2| {
-                        // Write higher clients first ⇒ sort by clientID & clock and remove decoders without content
-                        let left = dec1.current().unwrap();
-                        let right = dec2.current().unwrap();
-                        let lid = left.id();
-                        let rid = right.id();
-                        match lid.client.cmp(&rid.client) {
-                            Ordering::Equal => match lid.clock.cmp(&rid.clock) {
-                                Ordering::Equal if left.same_type(right) => Ordering::Equal,
-                                Ordering::Equal if left.is_skip() => Ordering::Greater,
-                                Ordering::Equal => Ordering::Less,
-                                Ordering::Less if !left.is_skip() || right.is_skip() => {
-                                    Ordering::Less
-                                }
-                                ordering => ordering,
-                            },
-                            ordering => ordering.reverse(),
-                        }
+                    .sort_by_key(|decoder| {
+                        let block = decoder.current().unwrap();
+                        let id = block.id();
+                        (Reverse(id.client), id.clock, block.is_skip())
                     });
             }
 
@@ -1084,14 +1071,15 @@ mod test {
 
     use crate::block::{Block, BlockRange, ClientID, Item, ItemContent};
     use crate::encoding::read::Cursor;
+    use crate::test_utils::exchange_updates;
     use crate::transaction::TransactionMut;
     use crate::types::{Delta, TypePtr};
     use crate::update::{BlockSet, Update, BLOCK_GC_REF_NUMBER, BLOCK_SKIP_REF_NUMBER};
     use crate::updates::decoder::{Decode, DecoderV1};
     use crate::updates::encoder::Encode;
     use crate::{
-        merge_updates_v1, Any, Doc, GetString, IdSet, Options, ReadTxn, StateVector, Text,
-        Transact, WriteTxn, XmlFragment, XmlOut, ID,
+        merge_updates_v1, Any, Doc, GetString, IdSet, Map, Options, ReadTxn, StateVector, Text,
+        TextPrelim, TextRef, Transact, WriteTxn, XmlFragment, XmlOut, ID,
     };
 
     #[test]
@@ -1645,6 +1633,69 @@ mod test {
         let encoded = u1.encode_v2();
         let u2 = Update::decode_v2(&encoded).unwrap();
         assert_eq!(u1, u2);
+    }
+
+    #[test]
+    fn merge_updates_with_item_and_gc_at_same_id() {
+        // `live` holds `a`'s text as an Item, `collected` (encoded after its parent was deleted)
+        // as GC. Rust's sort checks its comparator only past 20 elements.
+        let b = Doc::with_client_id(1);
+        let root = b.get_or_insert_map("root");
+        root.insert(&mut b.transact_mut(), "x", TextPrelim::new(""));
+        let a = Doc::with_client_id(1 << 32);
+        exchange_updates(&[&b, &a]);
+        let x: TextRef = a
+            .get_or_insert_map("root")
+            .get(&a.transact(), "x")
+            .unwrap()
+            .cast()
+            .unwrap();
+        x.push(&mut a.transact_mut(), "hello");
+        exchange_updates(&[&a, &b]);
+        let live = b
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default());
+        root.remove(&mut b.transact_mut(), "x");
+        let gc = Doc::new();
+        exchange_updates(&[&b, &gc]);
+        let collected = gc
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default());
+
+        let updates: Vec<&[u8]> = "noonnoonoonononononon"
+            .chars()
+            .map(|kind| {
+                if kind == 'o' {
+                    &live[..]
+                } else {
+                    &collected[..]
+                }
+            })
+            .collect();
+        let merged = merge_updates_v1(&updates).unwrap();
+
+        let replayed = Doc::new();
+        for update in &updates {
+            replayed
+                .transact_mut()
+                .apply_update(decode_update(update))
+                .unwrap();
+        }
+        let from_merge = Doc::new();
+        from_merge
+            .transact_mut()
+            .apply_update(decode_update(&merged))
+            .unwrap();
+        assert_eq!(
+            from_merge.transact().state_vector(),
+            replayed.transact().state_vector()
+        );
+        assert_eq!(
+            from_merge
+                .get_or_insert_map("root")
+                .len(&from_merge.transact()),
+            0
+        );
     }
 
     #[test]
