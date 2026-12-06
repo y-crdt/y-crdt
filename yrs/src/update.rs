@@ -1,18 +1,14 @@
+use crate::Doc;
 use crate::block::{
-    Block, BlockRange, ClientID, Item, ItemContent, BLOCK_GC_REF_NUMBER, BLOCK_SKIP_REF_NUMBER,
-    HAS_ORIGIN, HAS_PARENT_SUB, HAS_RIGHT_ORIGIN,
+    BLOCK_GC_REF_NUMBER, BLOCK_SKIP_REF_NUMBER, Block, BlockRange, ClientID, HAS_ORIGIN,
+    HAS_PARENT_SUB, HAS_RIGHT_ORIGIN, Item, ItemContent,
 };
-use crate::branch::BranchPtr;
-use crate::encoding::read::{Error, MalformedKind};
-use crate::error::UpdateError;
 use crate::id_set::IdSet;
-use crate::store::Store;
-use crate::transaction::TransactionMut;
-use crate::types::{TypePtr, TypeRef};
-use crate::updates::decoder::{Decode, Decoder};
-use crate::updates::encoder::{Encode, Encoder};
+use crate::lib0::{Decode, Decoder, Encode, Encoder, Error, MalformedKind};
+use crate::node::{NodePtr, TypePtr, TypeRef};
+use crate::transaction::TransactionState;
 use crate::utils::client_hasher::ClientHasher;
-use crate::{StateVector, ID};
+use crate::{ID, StateVector};
 use smallvec::SmallVec;
 use std::cmp::Ordering;
 use std::collections::hash_map::Entry;
@@ -21,7 +17,7 @@ use std::hash::BuildHasherDefault;
 use std::sync::Arc;
 
 #[derive(Debug, Default, PartialEq)]
-pub(crate) struct BlockSet {
+pub struct BlockSet {
     pub(crate) clients: HashMap<ClientID, VecDeque<Block>, BuildHasherDefault<ClientHasher>>,
 }
 
@@ -165,8 +161,10 @@ impl BlockSet {
 /// Update is conceptually similar to a block store itself, however the work patters are different.
 #[derive(Default, PartialEq)]
 pub struct Update {
-    pub(crate) blocks: BlockSet,
-    pub(crate) delete_set: IdSet,
+    #[doc(hidden)]
+    pub blocks: BlockSet,
+    #[doc(hidden)]
+    pub delete_set: IdSet,
 }
 
 impl Update {
@@ -325,29 +323,27 @@ impl Update {
     /// likely because there were missing blocks that are used as a dependencies of other blocks
     /// contained in this update.
     pub(crate) fn integrate(
-        &mut self,
-        txn: &mut TransactionMut,
-    ) -> Result<(Option<PendingUpdate>, Option<Update>), UpdateError> {
+        mut self,
+        doc: &mut Doc,
+        state: &mut TransactionState,
+    ) -> crate::Result<(Option<PendingUpdate>, Option<Update>)> {
         let remaining_blocks = if self.blocks.is_empty() {
             None
         } else {
             let mut picker = BlockPicker::new(&mut self.blocks);
             let mut next = picker.next();
-            let mut state = HashMap::new();
+            let mut clocks = HashMap::new();
             while let Some(mut stack_head) = next {
                 if !stack_head.is_skip() {
                     let id = stack_head.id();
                     let len = stack_head.len();
-                    let local_clock = state
+                    let local_clock = clocks
                         .entry(id.client)
-                        .or_insert_with(|| txn.store.blocks.get_clock(&id.client));
+                        .or_insert_with(|| doc.blocks.get_clock(&id.client));
                     let offset = (*local_clock as i32) - (id.clock as i32);
 
-                    if let Some(missing) =
-                        Self::missing_dependency(&mut stack_head, &mut txn.store)?
-                    {
-                        next =
-                            picker.switch(stack_head, &missing, |c| txn.store.blocks.get_clock(c));
+                    if let Some(missing) = Self::missing_dependency(&mut stack_head, doc)? {
+                        next = picker.switch(stack_head, &missing, |c| doc.blocks.get_clock(c));
                         continue;
                     } else {
                         // block has no missing dependencies, therefore we can integrate it right away
@@ -355,7 +351,8 @@ impl Update {
                             // Block was send out of order (previous blocks from the same client are
                             // missing), however since it has no dependency on them, it's still safe
                             // to integrate. For that we prepend the missing hole with a Skip block.
-                            txn.integrate_skip(
+                            state.integrate_skip(
+                                doc,
                                 BlockRange::new(
                                     ID::new(id.client, *local_clock),
                                     offset.abs() as u32,
@@ -363,7 +360,7 @@ impl Update {
                                 0,
                             );
                         }
-                        txn.integrate(stack_head, 0);
+                        state.integrate(doc, stack_head, 0);
                         *local_clock = (*local_clock).max(id.clock + len);
                     }
                 }
@@ -372,7 +369,7 @@ impl Update {
             picker.pending()
         };
 
-        let remaining_ds = txn.apply_delete(&self.delete_set).map(|ds| {
+        let remaining_ds = state.apply_delete(doc, &self.delete_set).map(|ds| {
             let mut update = Update::new();
             update.delete_set = ds;
             update
@@ -381,10 +378,7 @@ impl Update {
         Ok((remaining_blocks, remaining_ds))
     }
 
-    fn missing_dependency(
-        block: &mut Block,
-        store: &mut Store,
-    ) -> Result<Option<ClientID>, UpdateError> {
+    fn missing_dependency(block: &mut Block, store: &mut Doc) -> crate::Result<Option<ClientID>> {
         if let Block::Item(item) = block {
             if let Some(origin_left) = &item.origin {
                 if store.blocks.is_missing(origin_left) {
@@ -399,7 +393,7 @@ impl Update {
             }
 
             match &item.parent {
-                TypePtr::Branch(parent) => {
+                TypePtr::Node(parent) => {
                     if let Some(block) = &parent.item {
                         let parent_id = block.id();
                         if store.blocks.is_missing(parent_id) {
@@ -417,17 +411,17 @@ impl Update {
 
             #[cfg(feature = "weak")]
             match &item.content {
-                ItemContent::Type(branch) => {
-                    if let crate::types::TypeRef::WeakLink(source) = &branch.type_ref {
-                        let start = source.quote_start.id();
-                        let end = source.quote_end.id();
+                ItemContent::Node(branch) => {
+                    if let TypeRef::WeakLink(source) = &branch.type_ref {
+                        let start = source.start().id();
+                        let end = source.end().id();
                         if let Some(start) = start {
                             if store.blocks.is_missing(start) {
                                 return Ok(Some(start.client));
                             }
                         }
                         if start != end {
-                            if let Some(end) = &source.quote_end.id() {
+                            if let Some(end) = &source.end().id() {
                                 if store.blocks.is_missing(end) {
                                     return Ok(Some(end.client));
                                 }
@@ -463,7 +457,7 @@ impl Update {
             // the block store during decoding. Therefore, we retroactively reattach it here.
 
             item.parent = match &item.parent {
-                TypePtr::Branch(branch_ptr) => TypePtr::Branch(*branch_ptr),
+                TypePtr::Node(branch_ptr) => TypePtr::Node(*branch_ptr),
                 TypePtr::Unknown => match (item.left, item.right) {
                     (Some(left), _) if left.parent != TypePtr::Unknown => {
                         item.parent_sub = left.parent_sub.clone();
@@ -477,21 +471,21 @@ impl Update {
                 },
                 TypePtr::Named(name) => {
                     let branch = store.get_or_create_type(name.clone(), TypeRef::Undefined);
-                    TypePtr::Branch(branch)
+                    TypePtr::Node(branch)
                 }
                 TypePtr::ID(id) => {
                     let ptr = store.blocks.get_item(id);
                     if let Some(item) = ptr {
                         match &item.content {
-                            ItemContent::Type(branch) => {
-                                TypePtr::Branch(BranchPtr::from(branch.as_ref()))
+                            ItemContent::Node(branch) => {
+                                TypePtr::Node(NodePtr::from(branch.as_ref()))
                             }
                             ItemContent::Deleted(_) => TypePtr::Unknown,
                             other => {
-                                return Err(UpdateError::InvalidParent(
-                                    id.clone(),
-                                    other.get_ref_number(),
-                                ))
+                                return Err(Box::new(crate::Error::InvalidParent {
+                                    parent: id.clone(),
+                                    kind: other.kind(),
+                                }));
                             }
                         }
                     } else {
@@ -544,7 +538,10 @@ impl Update {
         }
     }
 
-    fn decode_block<D: Decoder>(id: ID, decoder: &mut D) -> Result<Option<Block>, Error> {
+    fn decode_block<D: Decoder>(
+        id: ID,
+        decoder: &mut D,
+    ) -> Result<Option<Block>, crate::lib0::Error> {
         let info = decoder.read_info()?;
         match info {
             BLOCK_SKIP_REF_NUMBER => {
@@ -835,7 +832,7 @@ impl Encode for Update {
 }
 
 impl Decode for Update {
-    fn decode<D: Decoder>(decoder: &mut D) -> Result<Self, Error> {
+    fn decode<D: Decoder>(decoder: &mut D) -> Result<Self, crate::lib0::Error> {
         // read blocks
         let clients_len: u32 = decoder.read_var()?;
         let mut clients = HashMap::with_hasher(BuildHasherDefault::default());
@@ -1080,19 +1077,17 @@ impl Iterator for IntoBlocks {
 mod test {
     use std::collections::{HashMap, VecDeque};
     use std::iter::FromIterator;
-    use std::sync::{Arc, Mutex};
 
-    use crate::block::{Block, BlockRange, ClientID, Item, ItemContent};
-    use crate::encoding::read::Cursor;
-    use crate::transaction::TransactionMut;
-    use crate::types::{Delta, TypePtr};
-    use crate::update::{BlockSet, Update, BLOCK_GC_REF_NUMBER, BLOCK_SKIP_REF_NUMBER};
-    use crate::updates::decoder::{Decode, DecoderV1};
-    use crate::updates::encoder::Encode;
-    use crate::{
-        merge_updates_v1, Any, Doc, GetString, IdSet, Options, ReadTxn, StateVector, Text,
-        Transact, WriteTxn, XmlFragment, XmlOut, ID,
+    use crate::block::{
+        BLOCK_GC_REF_NUMBER, BLOCK_SKIP_REF_NUMBER, Block, BlockRange, ClientID, Item, ItemContent,
     };
+
+    use crate::lib0::{Cursor, Decode, DecoderV1, Encode, Encoder, EncoderV1, Write};
+    use crate::node::TypePtr;
+    use crate::test_utils::Report;
+    use crate::transaction::TransactionMut;
+    use crate::update::{BlockSet, Update};
+    use crate::{Any, Delta, Doc, ID, IdSet, Options, Out, StateVector, merge_updates_v1};
 
     #[test]
     fn update_decode() {
@@ -1138,19 +1133,21 @@ mod test {
 
     #[test]
     fn update_merge() {
-        let d1 = Doc::with_client_id(1);
-        let txt1 = d1.get_or_insert_text("test");
+        let mut d1 = Doc::with_client_id(1);
         let mut t1 = d1.transact_mut();
+        let mut txt1 = t1.node_mut("test").unwrap();
 
-        let d2 = Doc::with_client_id(2);
-        let txt2 = d2.get_or_insert_text("test");
+        let mut d2 = Doc::with_client_id(2);
         let mut t2 = d2.transact_mut();
+        let mut txt2 = t2.node_mut("test").unwrap();
 
-        txt1.insert(&mut t1, 0, "aaa");
-        txt1.insert(&mut t1, 0, "aaa");
+        txt1.insert_text(0, "aaa");
+        txt1.insert_text(0, "aaa");
 
-        txt2.insert(&mut t2, 0, "bbb");
-        txt2.insert(&mut t2, 2, "bbb");
+        txt2.insert_text(0, "bbb");
+        txt2.insert_text(2, "bbb");
+        drop(txt1);
+        drop(txt2);
 
         let binary1 = t1.encode_update_v1();
         let binary2 = t2.encode_update_v1();
@@ -1167,14 +1164,16 @@ mod test {
         // the same output as sequence of updates applied individually
         let u12 = Update::merge_updates(vec![u1, u2]);
 
-        let d3 = Doc::with_client_id(3);
-        let txt3 = d3.get_or_insert_text("test");
+        let mut d3 = Doc::with_client_id(3);
         let mut t3 = d3.transact_mut();
         t3.apply_update(u12).unwrap();
+        let txt3 = t3.node_mut("test").unwrap();
 
-        let str1 = txt1.get_string(&t1);
-        let str2 = txt2.get_string(&t2);
-        let str3 = txt3.get_string(&t3);
+        let txt1 = t1.node("test").unwrap();
+        let txt2 = t2.node("test").unwrap();
+        let str1 = txt1.to_string();
+        let str2 = txt2.to_string();
+        let str3 = txt3.to_string();
 
         assert_eq!(str1, str2);
         assert_eq!(str2, str3);
@@ -1182,10 +1181,10 @@ mod test {
 
     #[test]
     fn test_duplicate_updates() {
-        let doc = Doc::with_client_id(1);
-        let txt = doc.get_or_insert_text("test");
+        let mut doc = Doc::with_client_id(1);
         let mut tr = doc.transact_mut();
-        txt.insert(&mut tr, 0, "aaa");
+        let mut txt = tr.node_mut("test").unwrap();
+        txt.insert_text(0, "aaa");
 
         let binary = tr.encode_update_v1();
         let u1 = decode_update(&binary);
@@ -1199,17 +1198,17 @@ mod test {
     #[test]
     fn test_multiple_clients_in_one_update() {
         let binary1 = {
-            let doc = Doc::with_client_id(1);
-            let txt = doc.get_or_insert_text("test");
+            let mut doc = Doc::with_client_id(1);
             let mut tr = doc.transact_mut();
-            txt.insert(&mut tr, 0, "aaa");
+            let mut txt = tr.node_mut("test").unwrap();
+            txt.insert_text(0, "aaa");
             tr.encode_update_v1()
         };
         let binary2 = {
-            let doc = Doc::with_client_id(2);
-            let txt = doc.get_or_insert_text("test");
+            let mut doc = Doc::with_client_id(2);
             let mut tr = doc.transact_mut();
-            txt.insert(&mut tr, 0, "bbb");
+            let mut txt = tr.node_mut("test").unwrap();
+            txt.insert_text(0, "bbb");
             tr.encode_update_v1()
         };
 
@@ -1251,19 +1250,19 @@ mod test {
         let update = vec![
             0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 198, 182, 140, 174, 4, 1, 2, 0, 0, 5,
         ];
-        let doc = Doc::with_options(Options {
+        let mut doc = Doc::with_options(Options {
             skip_gc: true,
             client_id: ClientID::new(1),
             ..Default::default()
         });
-        let prosemirror = doc.get_or_insert_xml_fragment("prosemirror");
         {
             let mut txn = doc.transact_mut();
             let u = Update::decode_v2(&before).unwrap();
             txn.apply_update(u).unwrap();
-            let linknote = prosemirror.get(&txn, 0);
+            let prosemirror = txn.node("prosemirror").unwrap();
+            let linknote = prosemirror.get(0);
             let actual = linknote.and_then(|xml| match xml {
-                XmlOut::Element(elem) => Some(elem.tag().clone()),
+                Out::Node(elem) => txn.node(elem.id).unwrap().name().cloned(),
                 _ => None,
             });
             assert_eq!(actual, Some("linknote".into()));
@@ -1273,40 +1272,33 @@ mod test {
             let u = Update::decode_v2(&update).unwrap();
             txn.apply_update(u).unwrap();
 
+            let prosemirror = txn.node("prosemirror").unwrap();
+
             // this should not panic
             let binary = txn.encode_update_v2();
             let _ = Update::decode_v2(&binary).unwrap();
 
-            let linknote = prosemirror.get(&txn, 0);
+            let linknote = prosemirror.get(0);
             assert!(linknote.is_none());
         }
     }
 
     #[test]
     fn merge_pending_updates() {
-        let d0 = Doc::with_client_id(0);
-        let server_updates = Arc::new(Mutex::new(vec![]));
-        {
-            let server_updates = server_updates.clone();
-            d0.observe_update_v1("sub", move |_, update| {
-                let mut lock = server_updates.lock().unwrap();
-                lock.push(update.update.clone());
-            })
-            .unwrap()
-        };
-        let txt = d0.get_or_insert_text("textBlock");
-        txt.apply_delta(&mut d0.transact_mut(), [Delta::insert("r")]);
-        txt.apply_delta(&mut d0.transact_mut(), [Delta::insert("o")]);
-        txt.apply_delta(&mut d0.transact_mut(), [Delta::insert("n")]);
-        txt.apply_delta(&mut d0.transact_mut(), [Delta::insert("e")]);
-        txt.apply_delta(&mut d0.transact_mut(), [Delta::insert("n")]);
-        d0.unobserve_update_v1("sub").unwrap();
+        let mut d0 = Doc::with_client_id(0);
+        let mut updates = vec![];
+        for c in ["r", "o", "n", "e", "n"] {
+            let mut txn = d0.transact_mut();
+            txn.node_mut("textBlock")
+                .unwrap()
+                .apply_delta(Delta::new().insert_text(c));
+            let mut r = Report::new(EncoderV1::new());
+            txn.commit(&mut r);
+            updates.push(r.encoder.to_vec());
+        }
         drop(d0);
 
-        let updates = Arc::into_inner(server_updates).unwrap();
-        let updates = updates.into_inner().unwrap();
-
-        let d1 = Doc::with_client_id(1);
+        let mut d1 = Doc::with_client_id(1);
         d1.transact_mut()
             .apply_update(Update::decode_v1(&updates[0]).unwrap())
             .unwrap();
@@ -1314,7 +1306,7 @@ mod test {
             .transact()
             .encode_state_as_update_v1(&StateVector::default());
 
-        let d2 = Doc::with_client_id(2);
+        let mut d2 = Doc::with_client_id(2);
         d2.transact_mut()
             .apply_update(Update::decode_v1(&u1).unwrap())
             .unwrap();
@@ -1325,7 +1317,7 @@ mod test {
             .transact()
             .encode_state_as_update_v1(&StateVector::default());
 
-        let d3 = Doc::with_client_id(3);
+        let mut d3 = Doc::with_client_id(3);
         d3.transact_mut()
             .apply_update(Update::decode_v1(&u2).unwrap())
             .unwrap();
@@ -1336,7 +1328,7 @@ mod test {
             .transact()
             .encode_state_as_update_v1(&StateVector::default());
 
-        let d4 = Doc::with_client_id(4);
+        let mut d4 = Doc::with_client_id(4);
         d4.transact_mut()
             .apply_update(Update::decode_v1(&u3).unwrap())
             .unwrap();
@@ -1347,7 +1339,7 @@ mod test {
             .transact()
             .encode_state_as_update_v1(&StateVector::default());
 
-        let d5 = Doc::with_client_id(5);
+        let mut d5 = Doc::with_client_id(5);
         d5.transact_mut()
             .apply_update(Update::decode_v1(&u4).unwrap())
             .unwrap();
@@ -1355,9 +1347,8 @@ mod test {
             .apply_update(Update::decode_v1(&updates[4]).unwrap())
             .unwrap();
 
-        let txt5 = d5.get_or_insert_text("textBlock");
-        let str = txt5.get_string(&d5.transact());
-        assert_eq!(str, "nenor");
+        let str5 = d5.transact().node("textBlock").unwrap().to_string();
+        assert_eq!(str5, "nenor");
     }
 
     #[test]
@@ -1385,7 +1376,7 @@ mod test {
             ],
         ];
 
-        let doc = Doc::new();
+        let mut doc = Doc::new();
         {
             let mut txn = doc.transact_mut();
             for u in &updates {
@@ -1393,19 +1384,19 @@ mod test {
             }
         }
 
-        let txt = doc.get_or_insert_text("t");
-        assert_eq!(txt.get_string(&doc.transact()), "mddpc");
+        let txt = doc.transact().node("t").unwrap().to_string();
+        assert_eq!(txt, "mddpc");
     }
 
     #[test]
     fn apply_update_filling_middle_of_skip() {
         // Anchor client D builds "PQ".
-        let d = Doc::with_client_id(100);
+        let mut d = Doc::with_client_id(100);
         {
-            let txt = d.get_or_insert_text("t");
             let mut txn = d.transact_mut();
-            txt.insert(&mut txn, 0, "P");
-            txt.insert(&mut txn, 1, "Q");
+            let mut txt = txn.node_mut("t").unwrap();
+            txt.insert_text(0, "P");
+            txt.insert_text(1, "Q");
         }
         let d_state = d
             .transact()
@@ -1417,31 +1408,30 @@ mod test {
         //     C:1/C:2 are missing, creating a Skip over clocks [1,3).
         //   - C:2 anchors to present blocks outside the Skip (left D:0, right C:0) => when it
         //     arrives after C:3 it lands in the MIDDLE of the Skip (diff_start > 0).
-        let c = Doc::with_client_id(1);
+        let mut c = Doc::with_client_id(1);
         c.transact_mut()
             .apply_update(Update::decode_v1(&d_state).unwrap())
             .unwrap();
-        let updates = Arc::new(Mutex::new(vec![]));
-        {
-            let updates = updates.clone();
-            c.observe_update_v1("sub", move |_, e| {
-                updates.lock().unwrap().push(e.update.clone())
-            })
-            .unwrap()
+        let mut updates = vec![];
+        let mut insert = |index: u32, chunk: &str| {
+            let mut txn = c.transact_mut();
+            txn.node_mut("t").unwrap().insert_text(index, chunk);
+            let mut r = Report::new(EncoderV1::new());
+            txn.commit(&mut r);
+            updates.push(r.encoder.to_vec());
         };
-        let txt = c.get_or_insert_text("t");
-        txt.insert(&mut c.transact_mut(), 1, "a"); // C:0  "PaQ"    left D:0, right D:1
-        txt.insert(&mut c.transact_mut(), 2, "b"); // C:1  "PabQ"   left C:0, right D:1
-        txt.insert(&mut c.transact_mut(), 1, "c"); // C:2  "PcabQ"  left D:0, right C:0
-        txt.insert(&mut c.transact_mut(), 5, "d"); // C:3  "PcabQd" left D:1, right none
-        c.unobserve_update_v1("sub").unwrap();
+
+        insert(1, "a"); // C:0  "PaQ"    left D:0, right D:1
+        insert(2, "b"); // C:1  "PabQ"   left C:0, right D:1
+        insert(1, "c"); // C:2  "PcabQ"  left D:0, right C:0
+        insert(5, "d"); // C:3  "PcabQd" left D:1, right none
 
         let mut msgs = vec![d_state];
-        msgs.extend(updates.lock().unwrap().iter().cloned());
+        msgs.extend(updates.iter().cloned());
         // msgs: [D state, C:0, C:1, C:2, C:3]
 
         let apply = |order: &[usize]| -> String {
-            let doc = Doc::new();
+            let mut doc = Doc::new();
             {
                 let mut txn = doc.transact_mut();
                 for &i in order {
@@ -1449,9 +1439,7 @@ mod test {
                         .unwrap();
                 }
             }
-            let txt = doc.get_or_insert_text("t");
-            let s = txt.get_string(&doc.transact());
-            s
+            doc.transact().node("t").unwrap().to_string()
         };
 
         // ground truth: full causal delivery order
@@ -1474,7 +1462,7 @@ mod test {
                 skip_gc: true,
                 ..Default::default()
             };
-            let doc = Doc::with_options(opts);
+            let mut doc = Doc::with_options(opts);
             {
                 let mut txn = doc.transact_mut();
                 for u in updates {
@@ -1482,8 +1470,8 @@ mod test {
                 }
             }
             let txn = doc.transact();
-            let t = txn.get_text("t").unwrap();
-            t.get_string(&txn)
+            let t = txn.node("t").unwrap();
+            t.to_string()
         }
 
         let a = vec![1, 1, 174, 156, 239, 251, 3, 0, 4, 1, 1, 116, 1, 124, 0]; // insert "|" at 0,
@@ -1513,13 +1501,13 @@ mod test {
         let ahead = [1, 1, 1, 102, 1, 1, 2, b'f', 1, 1, 1, 1, 1, 1, 63];
         // client 1, clock 70: 196 deleted clocks around the one above
         let around = [1, 1, 1, 70, 1, 1, 2, b'f', 1, 0xc4, 1, 1, 1, 0];
-        let doc = Doc::with_client_id(1);
+        let mut doc = Doc::with_client_id(1);
         let mut txn = doc.transact_mut();
         txn.apply_update(Update::decode_v1(&ahead).unwrap())
             .unwrap();
         txn.apply_update(Update::decode_v1(&around).unwrap())
             .unwrap();
-        assert!(txn.store().pending.is_none());
+        assert!(txn.doc().pending.is_none());
         assert_eq!(inserts(&txn), [(70, 196)]);
     }
 
@@ -1527,8 +1515,6 @@ mod test {
     fn apply_update_around_known_content() {
         /// Encodes dependency-free GC structs of client 1, with Skips in between.
         fn gc_update(ranges: &[(u32, u32)]) -> Vec<u8> {
-            use crate::encoding::write::Write;
-            use crate::updates::encoder::{Encoder, EncoderV1};
             let mut blocks = Vec::new();
             let mut clock = ranges[0].0;
             for &(start, len) in ranges {
@@ -1552,13 +1538,13 @@ mod test {
         }
 
         fn check(updates: &[&[(u32, u32)]], expected: &[(u32, u32)]) {
-            let doc = Doc::with_client_id(2);
+            let mut doc = Doc::with_client_id(2);
             let mut txn = doc.transact_mut();
             for ranges in updates {
                 let update = Update::decode_v1(&gc_update(ranges)).unwrap();
                 txn.apply_update(update).unwrap();
             }
-            assert!(txn.store().pending.is_none(), "pending after {:?}", updates);
+            assert!(txn.doc().pending.is_none(), "pending after {:?}", updates);
             assert_eq!(inserts(&txn), expected, "after {:?}", updates);
         }
 
@@ -1651,11 +1637,11 @@ mod test {
     fn pending_update_check() {
         let update = update_with_skips();
         let expected = update.encode_v1();
-        let doc = Doc::with_client_id(2);
+        let mut doc = Doc::with_client_id(2);
         let mut txn = doc.transact_mut();
-        let txt = txn.get_or_insert_text("test");
+        txn.node_mut("test").unwrap();
         txn.apply_update(update).unwrap();
-        let str = txt.get_string(&txn);
+        let str = txn.node("test").unwrap().to_string();
         assert_eq!(str, "hello"); // 'world' is missing because of skip block
         assert!(txn.has_missing_updates());
         let state = txn.encode_state_as_update_v1(&Default::default());
@@ -1671,51 +1657,44 @@ mod test {
     #[test]
     fn pending_update_stuck() {
         // simplified example of https://github.com/y-crdt/y-crdt/issues/779
-        let d1 = Doc::with_client_id(1);
-        let d2 = Doc::with_client_id(2);
+        let mut d1 = Doc::with_client_id(1);
+        let mut d2 = Doc::with_client_id(2);
 
-        let t1 = d1.get_or_insert_text("text");
-        let t2 = d2.get_or_insert_text("text");
-
-        let updates = Arc::new(Mutex::new(Vec::new()));
-        let observe = |doc: &Doc| {
-            let updates = updates.clone();
-            doc.observe_update_v1("test", move |tx, u| {
-                if tx.origin.is_none() {
-                    updates.lock().unwrap().push(u.update.clone());
-                }
-            })
-            .unwrap();
+        // inserts `text` into the "text" node of `doc` and returns the resulting update
+        let insert = |doc: &mut Doc, index: u32, text: &str| {
+            let mut txn = doc.transact_mut();
+            txn.node_mut("text").unwrap().insert_text(index, text);
+            let mut r = Report::new(EncoderV1::new());
+            txn.commit(&mut r);
+            r.encoder.to_vec()
         };
-        observe(&d1);
-        observe(&d2);
+        let apply = |doc: &mut Doc, update: &[u8]| {
+            doc.transact_mut()
+                .apply_update(Update::decode_v1(update).unwrap())
+                .unwrap();
+        };
 
-        let update = |i: usize| Update::decode_v1(&updates.lock().unwrap()[i]).unwrap();
+        let u0 = insert(&mut d2, 0, "x"); // no deps
+        let u1 = insert(&mut d1, 0, "y"); // no deps
 
-        t2.insert(&mut d2.transact_mut(), 0, "x"); // updates[0] (no deps)
-        t1.insert(&mut d1.transact_mut(), 0, "y"); // updates[1] (no deps)
+        apply(&mut d2, &u1);
 
-        d2.transact_mut_with("r").apply_update(update(1)).unwrap();
+        let u2 = insert(&mut d2, 0, "word "); // dep: d1:0
 
-        t2.insert(&mut d2.transact_mut(), 0, "word "); // updates[2] (dep: d1:0)
+        apply(&mut d1, &u0);
+        apply(&mut d1, &u2);
 
-        d1.transact_mut_with("r").apply_update(update(0)).unwrap();
-        d1.transact_mut_with("r").apply_update(update(2)).unwrap();
+        let u3 = insert(&mut d1, 5, "next "); // dep: d1:5
 
-        t1.insert(&mut d1.transact_mut(), 5, "next "); // updates[3] (dep: d1:5)
+        let mut d3 = Doc::new();
+        for u in [&u3, &u2, &u0, &u1] {
+            apply(&mut d3, u);
+        }
 
-        let d3 = Doc::new();
-        let t3 = d3.get_or_insert_text("text");
-
-        d3.transact_mut().apply_update(update(3)).unwrap();
-        d3.transact_mut().apply_update(update(2)).unwrap();
-        d3.transact_mut().apply_update(update(0)).unwrap();
-        d3.transact_mut().apply_update(update(1)).unwrap();
-
-        let tx = d3.transact();
-        assert_eq!(t3.get_string(&tx), "word next yx");
+        let txn = d3.transact();
+        assert_eq!(txn.node("text").unwrap().to_string(), "word next yx");
         assert!(
-            tx.store().pending.is_none(),
+            txn.doc().pending.is_none(),
             "all updates should be integrated"
         );
     }
@@ -1784,27 +1763,22 @@ mod test {
 
     mod malformed_input {
         use crate::block::{BLOCK_GC_REF_NUMBER, BLOCK_SKIP_REF_NUMBER};
-        use crate::encoding::read::{Error, MalformedKind};
-        use crate::updates::decoder::Decode;
-        use crate::{Doc, GetString, ReadTxn, StateVector, Text, Transact, Update};
+        use crate::lib0::{Decode, Error, MalformedKind};
+        use crate::{Doc, StateVector, Update};
         use std::assert_matches;
 
         const TEXT: &str = "hello world, this is a yrs document";
 
         fn valid_update() -> Vec<u8> {
-            let doc = Doc::new();
-            let text = doc.get_or_insert_text("t");
-            text.push(&mut doc.transact_mut(), TEXT);
-            let update = {
-                let txn = doc.transact();
-                txn.encode_state_as_update_v1(&StateVector::default())
-            };
-            update
+            let mut doc = Doc::new();
+            doc.transact_mut().node_mut("t").unwrap().push_text(TEXT);
+            doc.transact()
+                .encode_state_as_update_v1(&StateVector::default())
         }
 
         fn decode_and_apply(bytes: &[u8]) {
             if let Ok(update) = Update::decode_v1(bytes) {
-                let doc = Doc::new();
+                let mut doc = Doc::new();
                 let _ = doc.transact_mut().apply_update(update);
             }
         }
@@ -1832,11 +1806,14 @@ mod test {
                 }
             }
         }
+
         #[test]
         fn empty_client_listing() {
-            let doc = Doc::with_client_id(5);
-            let text = doc.get_or_insert_text("text");
-            text.insert(&mut doc.transact_mut(), 0, "a");
+            let mut doc = Doc::with_client_id(5);
+            doc.transact_mut()
+                .node_mut("text")
+                .unwrap()
+                .insert_text(0, "a");
             // client 5 with no blocks, then with only a zero-length string item
             let no_blocks = [1, 0, 5, 0, 0];
             let zero_len = [1, 1, 5, 0, 0x04, 1, 4, b't', b'e', b'x', b't', 0, 0];
@@ -1844,7 +1821,7 @@ mod test {
                 let update = Update::decode_v1(bin).unwrap();
                 doc.transact_mut().apply_update(update).unwrap();
             }
-            assert_eq!(text.get_string(&doc.transact()), "a");
+            assert_eq!(doc.transact().node("text").unwrap().to_string(), "a");
         }
 
         #[test]

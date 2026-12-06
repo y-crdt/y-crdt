@@ -1,9 +1,9 @@
-use crate::block::{
-    BlockRange, ItemPtr, BLOCK_GC_REF_NUMBER, BLOCK_SKIP_REF_NUMBER, HAS_ORIGIN, HAS_RIGHT_ORIGIN,
-};
-use crate::types::TypePtr;
-use crate::updates::encoder::Encoder;
 use crate::ID;
+use crate::block::{
+    BLOCK_GC_REF_NUMBER, BLOCK_SKIP_REF_NUMBER, BlockRange, HAS_ORIGIN, HAS_RIGHT_ORIGIN, ItemPtr,
+};
+use crate::lib0::Encoder;
+use crate::node::TypePtr;
 use std::ops::Deref;
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -94,7 +94,7 @@ impl From<ItemSlice> for BlockSlice {
 /// blocks without need to splice them.
 ///
 /// If an underlying [Item] needs to be spliced to fit the boundaries defined by a corresponding
-/// [ItemSlice], this can be done with help of transaction (see: [Store::materialize]).
+/// [ItemSlice], this can be done with help of transaction (see: [Doc::materialize]).
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub(crate) struct ItemSlice {
     pub ptr: ItemPtr,
@@ -133,6 +133,11 @@ impl ItemSlice {
         let mut id = self.ptr.id;
         id.clock += self.end;
         id
+    }
+
+    /// Returns [BlockRange] representing part of the item covered by current slice.
+    pub fn range(&self) -> BlockRange {
+        BlockRange::new(self.id(), self.end - self.start + 1)
     }
 
     /// Trim a number of countable elements from the beginning of a current slice.
@@ -206,7 +211,7 @@ impl ItemSlice {
         }
         if cant_copy_parent_info {
             match &item.parent {
-                TypePtr::Branch(branch) => {
+                TypePtr::Node(branch) => {
                     if let Some(block) = branch.item {
                         encoder.write_parent_info(false);
                         encoder.write_left_id(block.id());

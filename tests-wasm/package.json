@@ -5,8 +5,8 @@
   "description": "Test suite for Yrs Web Assembly package.",
   "main": "index.js",
   "scripts": {
-    "build": "wasm-pack build --target nodejs ../ywasm",
-    "test": "node  --experimental-wasm-modules index.js"
+    "build": "npm --prefix ../ywasm/js install && npm --prefix ../ywasm/js run build",
+    "test": "node index.js"
   },
   "contributors": [
     "Bartosz Sypytkowski <b.sypytkowski@gmail.com>",
@@ -15,7 +15,6 @@
   "license": "MIT",
   "dependencies": {
     "lib0": "^0.2.42",
-    "ywasm": "file:../ywasm/pkg",
-    "zlib": "^1.0.5"
+    "ywasm": "file:../ywasm/js"
   }
 }

@@ -1,12 +1,11 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion, SamplingMode};
-use yrs::encoding::read::{Cursor, Read};
-use yrs::encoding::write::Write;
+use criterion::{Criterion, SamplingMode, black_box, criterion_group, criterion_main};
 use yrs::Any;
+use yrs::lib0::{Cursor, Read, Write};
 
 const BENCHMARK_SIZE: u32 = 100000;
 
 fn bench_encoding(c: &mut Criterion) {
-    let mut encoding_group = c.benchmark_group("encoding");
+    let mut encoding_group = c.benchmark_group("lib0");
     encoding_group.sampling_mode(SamplingMode::Flat);
 
     encoding_group.bench_function("var_int (64 bit)", |b| {

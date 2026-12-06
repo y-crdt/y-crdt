@@ -1,12 +1,12 @@
-use crate::block::{Block, BlockRange, BlockRef, ClientID, ItemPtr, ID};
+use crate::block::{Block, BlockRange, BlockRef, ClientID, ID, ItemPtr};
+use crate::node::TypePtr;
 use crate::slice::ItemSlice;
-use crate::types::TypePtr;
 use crate::update::BlockSet;
 use crate::utils::client_hasher::ClientHasher;
 use crate::*;
 use std::cell::UnsafeCell;
-use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::hash::BuildHasherDefault;
 use std::ops::{Index, Range, RangeInclusive};
 use std::vec::Vec;
@@ -197,7 +197,7 @@ impl ClientBlockList {
                     let left = ItemPtr::from(left);
                     let right = ItemPtr::from(right.as_ref());
                     if let Some(key) = right.parent_sub.as_deref() {
-                        if let TypePtr::Branch(mut parent) = right.parent {
+                        if let TypePtr::Node(mut parent) = right.parent {
                             if let Some(e) = parent.map.get_mut(key) {
                                 if right == *e {
                                     *e = ItemPtr::from(left);
@@ -231,7 +231,7 @@ impl ClientBlockList {
                 // update parent's map entry if necessary
                 if let Block::Item(right) = right {
                     if let Some(parent_sub) = &right.parent_sub {
-                        if let Some(mut parent) = right.parent.as_branch().copied() {
+                        if let Some(mut parent) = right.parent.as_node().copied() {
                             let e = parent.map.get_mut(parent_sub).unwrap();
                             if &**e == &**right {
                                 *e = left.as_item().unwrap(); // already confirmed they're the same_type
@@ -289,6 +289,7 @@ pub(crate) type IterMut<'a> = std::collections::hash_map::IterMut<'a, ClientID, 
 impl BlockStore {
     /// Checks if block store is empty. Empty block store doesn't contain any blocks, neither active
     /// nor tombstoned.
+    #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.clients.is_empty()
     }
@@ -297,6 +298,7 @@ impl BlockStore {
         id.clock >= self.get_clock(&id.client) || self.skips.contains(id)
     }
 
+    #[allow(dead_code)]
     pub fn contains(&self, id: &ID) -> bool {
         if let Some(clients) = self.clients.get(&id.client) {
             id.clock < clients.clock()

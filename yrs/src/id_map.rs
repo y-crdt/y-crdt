@@ -1,15 +1,13 @@
 use crate::block::{BlockRange, ClientID};
-use crate::encoding::read::Error;
-use crate::encoding::serde::{from_any, to_any};
-use crate::ids::{IdMapInner, IdRanges, Merge};
-use crate::updates::decoder::{Decode, Decoder};
-use crate::updates::encoder::{Encode, Encoder};
-use crate::{IdSet, ID};
-use serde::de::DeserializeOwned;
+use crate::ids::{IdMapInner, IdRanges, Merge, RangesSlice};
+use crate::lib0::serde::{from_any, to_any};
+use crate::lib0::{Decode, Decoder, Encode, Encoder};
+use crate::{ID, IdSet};
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use smallvec::SmallVec;
-use std::collections::btree_map::Entry;
 use std::collections::HashSet;
+use std::collections::btree_map::Entry;
 use std::hash::Hash;
 use std::ops::{Deref, Range};
 use std::sync::Arc;
@@ -39,7 +37,7 @@ impl<A: PartialEq> PartialEq for ContentAttributes<A> {
     }
 }
 
-impl<A: PartialEq + Eq + Hash + Clone> Merge for ContentAttributes<A> {
+impl<A: PartialEq + Eq + Hash> Merge for ContentAttributes<A> {
     fn merge(&mut self, other: &Self) {
         for attr in &other.0 {
             if !self.0.contains(attr) {
@@ -70,13 +68,22 @@ impl<A> ContentAttributes<A> {
 // IdMap<A>
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
-pub struct IdMap<A: PartialEq + Eq + Hash + Clone> {
+#[derive(Debug)]
+pub struct IdMap<A: PartialEq + Eq + Hash> {
     attrs: HashSet<ContentAttribute<A>>,
     inner: IdMapInner<ContentAttributes<A>>,
 }
 
-impl<A: PartialEq + Eq + Hash + Clone> IdMap<A> {
+impl<A: PartialEq + Eq + Hash> Clone for IdMap<A> {
+    fn clone(&self) -> Self {
+        IdMap {
+            attrs: self.attrs.clone(),
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+impl<A: PartialEq + Eq + Hash> IdMap<A> {
     pub fn new() -> Self {
         IdMap {
             inner: IdMapInner::new(),
@@ -85,14 +92,14 @@ impl<A: PartialEq + Eq + Hash + Clone> IdMap<A> {
     }
 }
 
-impl<A: PartialEq + Eq + Hash + Clone> Default for IdMap<A> {
+impl<A: PartialEq + Eq + Hash> Default for IdMap<A> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<A: PartialEq + Eq + Hash + Clone> IdMap<A> {
-    pub fn from_set(id_set: IdSet, attrs: Vec<ContentAttribute<A>>) -> Self {
+impl<A: PartialEq + Eq + Hash> IdMap<A> {
+    pub fn from_set(id_set: &IdSet, attrs: Vec<ContentAttribute<A>>) -> Self {
         let mut id_map = IdMap::new();
         let mut attrs: SmallVec<[ContentAttribute<A>; 2]> = attrs.into();
         attrs.dedup();
@@ -118,6 +125,23 @@ impl<A: PartialEq + Eq + Hash + Clone> IdMap<A> {
 
     pub fn contains(&self, id: &ID) -> bool {
         self.inner.contains(id)
+    }
+
+    pub fn covered_len(&self, range: &BlockRange) -> u32 {
+        let mut covered = 0;
+        for (range, attrs) in self.slice(range) {
+            if attrs.is_some() {
+                covered += range.end - range.start;
+            }
+        }
+        covered
+    }
+
+    /// Splits `range` into consecutive ranges with their attributes.
+    /// Gaps are represented as `None` params.
+    pub fn slice(&self, range: &BlockRange) -> Slices<'_, A> {
+        let ranges = self.inner.get(&range.client);
+        Slices(RangesSlice::new(ranges, range.clock, range.len))
     }
 
     pub fn attributions(&self, range: &BlockRange) -> Vec<AttrRange<A>> {
@@ -169,8 +193,9 @@ impl<A: PartialEq + Eq + Hash + Clone> IdMap<A> {
         result
     }
 
+    /// Attributes `range` with `attrs`. An empty `attrs` list still marks the range as attributed.
     pub fn insert(&mut self, range: BlockRange, attrs: Vec<ContentAttribute<A>>) {
-        if attrs.is_empty() || range.len == 0 {
+        if range.len == 0 {
             return;
         }
 
@@ -221,7 +246,6 @@ impl<A: PartialEq + Eq + Hash + Clone> IdMap<A> {
     pub fn filter<F>(&self, predicate: F) -> Self
     where
         F: Fn(&[ContentAttribute<A>]) -> bool,
-        A: Clone,
     {
         let mut filtered = IdMap::new();
         for (client, ranges) in self.inner.iter() {
@@ -267,13 +291,13 @@ impl<A: PartialEq + Eq + Hash + Clone> IdMap<A> {
     }
 }
 
-impl<A: PartialEq + Eq + Hash + Clone> PartialEq for IdMap<A> {
+impl<A: PartialEq + Eq + Hash> PartialEq for IdMap<A> {
     fn eq(&self, other: &Self) -> bool {
         self.inner == other.inner
     }
 }
 
-impl<A: PartialEq + Eq + Hash + Clone> Diff<IdSet> for IdMap<A> {
+impl<A: PartialEq + Eq + Hash> Diff<IdSet> for IdMap<A> {
     fn diff_with(&mut self, other: &IdSet) {
         self.inner.diff_with(&other.0);
     }
@@ -281,21 +305,32 @@ impl<A: PartialEq + Eq + Hash + Clone> Diff<IdSet> for IdMap<A> {
 
 impl<A, U> Diff<IdMap<U>> for IdMap<A>
 where
-    A: Eq + Hash + Clone,
-    U: Eq + Hash + Clone,
+    A: Eq + Hash,
+    U: Eq + Hash,
 {
     fn diff_with(&mut self, other: &IdMap<U>) {
         self.inner.diff_with(&other.inner);
     }
 }
 
-pub struct Iter<'a, A: PartialEq + Eq + Hash + Clone> {
+pub struct Slices<'a, A>(RangesSlice<'a, ContentAttributes<A>>);
+
+impl<'a, A> Iterator for Slices<'a, A> {
+    type Item = (Range<u32>, Option<&'a ContentAttributes<A>>);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next()
+    }
+}
+
+pub struct Iter<'a, A: PartialEq + Eq + Hash> {
     inner: std::collections::btree_map::Iter<'a, ClientID, IdRanges<ContentAttributes<A>>>,
     current_client: Option<ClientID>,
     current_iter: Option<std::slice::Iter<'a, (Range<u32>, ContentAttributes<A>)>>,
 }
 
-impl<'a, A: PartialEq + Eq + Hash + Clone> Iter<'a, A> {
+impl<'a, A: PartialEq + Eq + Hash> Iter<'a, A> {
     fn new(id_map: &'a IdMap<A>) -> Self {
         Iter {
             inner: id_map.inner.clients().iter(),
@@ -305,7 +340,7 @@ impl<'a, A: PartialEq + Eq + Hash + Clone> Iter<'a, A> {
     }
 }
 
-impl<'a, A: PartialEq + Eq + Hash + Clone> Iterator for Iter<'a, A> {
+impl<'a, A: PartialEq + Eq + Hash> Iterator for Iter<'a, A> {
     type Item = (ClientID, AttrRange<A>);
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -328,7 +363,7 @@ impl<'a, A: PartialEq + Eq + Hash + Clone> Iterator for Iter<'a, A> {
     }
 }
 
-impl<A: PartialEq + Eq + Hash + Clone> From<IdMap<A>> for IdSet {
+impl<A: PartialEq + Eq + Hash> From<IdMap<A>> for IdSet {
     fn from(value: IdMap<A>) -> Self {
         let mut set = IdSet::default();
         for (client, ranges) in value.inner.clients() {
@@ -341,7 +376,7 @@ impl<A: PartialEq + Eq + Hash + Clone> From<IdMap<A>> for IdSet {
     }
 }
 
-impl<A: Serialize + PartialEq + Eq + Hash + Clone> Encode for IdMap<A> {
+impl<A: Serialize + PartialEq + Eq + Hash> Encode for IdMap<A> {
     fn encode<E: Encoder>(&self, encoder: &mut E) {
         encoder.write_var(self.inner.len() as u32);
         let mut last_written_client_id: u64 = 0;
@@ -393,8 +428,8 @@ impl<A: Serialize + PartialEq + Eq + Hash + Clone> Encode for IdMap<A> {
     }
 }
 
-impl<A: DeserializeOwned + PartialEq + Eq + Hash + Clone> Decode for IdMap<A> {
-    fn decode<D: Decoder>(decoder: &mut D) -> Result<Self, Error> {
+impl<A: DeserializeOwned + PartialEq + Eq + Hash> Decode for IdMap<A> {
+    fn decode<D: Decoder>(decoder: &mut D) -> Result<Self, crate::lib0::Error> {
         let mut id_map = IdMap::new();
         let num_clients: u32 = decoder.read_var()?;
         let mut visited_attributions: Vec<ContentAttribute<A>> = Vec::new();
@@ -526,9 +561,8 @@ impl<A: std::fmt::Display> std::fmt::Display for ContentAttribute<A> {
 mod test {
     use crate::block::{BlockRange, ClientID};
     use crate::id_map::{ContentAttribute, Diff, IdMap};
-    use crate::updates::decoder::Decode;
-    use crate::updates::encoder::Encode;
-    use crate::{IdSet, ID};
+    use crate::lib0::{Decode, Encode};
+    use crate::{ID, IdSet};
     use serde::Serialize;
     use std::hash::Hash;
 
@@ -798,10 +832,38 @@ mod test {
         assert_eq!(set, expected);
     }
 
-    #[ignore]
     #[test]
     fn attribution_encoding() {
-        //TODO: to make this test pass, we need to update transaction with notion of insert/delete id sets
+        use crate::test_utils::on_committed;
+        use crate::{AttrValue, Doc};
+        let mut attributions = IdMap::<AttrValue>::new();
+        let mut doc = Doc::with_client_id(1);
+        for i in 0..100u32 {
+            let mut txn = doc.transact_mut();
+            let mut text = txn.node_mut("text").unwrap();
+            let len = text.len();
+            if i % 2 == 1 && len > 0 {
+                let pos = fastrand::u32(0..len);
+                text.remove(pos, fastrand::u32(0..(len - pos)));
+            } else {
+                text.insert_text(fastrand::u32(0..=len), "word");
+            }
+            txn.commit(&mut on_committed(|t| {
+                let ins = vec![
+                    ContentAttribute::insert("userX"),
+                    ContentAttribute::insert_at(42),
+                ];
+                let del = vec![
+                    ContentAttribute::delete("userX"),
+                    ContentAttribute::delete_at(42),
+                ];
+                attributions.merge_with(IdMap::from_set(t.insert_set(), ins));
+                attributions.merge_with(IdMap::from_set(t.delete_set(), del));
+            }));
+        }
+        assert!(!attributions.is_empty());
+        let decoded = IdMap::<AttrValue>::decode_v1(&attributions.encode_v1()).unwrap();
+        assert_eq!(decoded, attributions);
     }
 
     fn construct<const N: usize>(ops: [(u64, u32, u32, Vec<u32>); N]) -> IdMap<u32> {

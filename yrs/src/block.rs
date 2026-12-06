@@ -1,18 +1,13 @@
 use crate::block_store::BlockStore;
-use crate::branch::{Branch, BranchPtr};
-use crate::doc::{DocAddr, OffsetKind};
-use crate::encoding::read::Error;
+use crate::doc::OffsetKind;
 use crate::gc::GCCollector;
+use crate::lib0::{Decode, Decoder, Encode, Encoder};
+use crate::node::{Node, NodePtr, TypePtr, TypeRef};
 use crate::slice::{BlockSlice, ItemSlice};
-use crate::store::Store;
-use crate::transaction::TransactionMut;
-use crate::types::text::update_current_attributes;
-use crate::types::{Attrs, TypePtr, TypeRef};
+use crate::transaction::TransactionState;
 use crate::undo::UndoStack;
-use crate::updates::decoder::{Decode, Decoder};
-use crate::updates::encoder::{Encode, Encoder};
 use crate::utils::OptionExt;
-use crate::{Any, Doc, IdSet, Options, Out, Transact};
+use crate::{Any, Doc, IdSet, Options, Out, Uuid};
 use serde::{Deserialize, Serialize};
 use smallstr::SmallString;
 use std::borrow::Cow;
@@ -213,7 +208,7 @@ impl<'a> BlockRef<'a> {
     }
 }
 
-pub(crate) enum Block {
+pub enum Block {
     Item(Box<Item>),
     GC(BlockRange),
     Skip(BlockRange),
@@ -272,7 +267,7 @@ impl Block {
 
     pub fn range(&self) -> BlockRange {
         match self {
-            Block::Item(item) => BlockRange::new(item.id, item.len),
+            Block::Item(item) => item.range(),
             Block::GC(gc) => gc.clone(),
             Block::Skip(skip) => skip.clone(),
         }
@@ -308,7 +303,7 @@ impl Block {
         }
     }
 
-    pub fn as_slice(&self) -> BlockSlice {
+    pub(crate) fn as_slice(&self) -> BlockSlice {
         match self {
             Block::Item(item) => {
                 let ptr = ItemPtr::from(item.as_ref());
@@ -431,9 +426,16 @@ unsafe impl Send for ItemPtr {}
 unsafe impl Sync for ItemPtr {}
 
 impl ItemPtr {
+    /// Returns a raw mutable pointer to the underlying Item.
+    #[allow(dead_code)]
+    pub(crate) fn as_ptr(self) -> *mut Item {
+        self.0.as_ptr()
+    }
+
     pub(crate) fn redo<M>(
         &mut self,
-        txn: &mut TransactionMut,
+        doc: &mut Doc,
+        state: &mut TransactionState,
         redo_items: &HashSet<ItemPtr>,
         items_to_delete: &IdSet,
         s1: &UndoStack<M>,
@@ -442,11 +444,11 @@ impl ItemPtr {
         let self_ptr = self.clone();
         let item = self.deref_mut();
         if let Some(redone) = item.redone.as_ref() {
-            let slice = txn.store.blocks.get_item_clean_start(redone)?;
-            return Some(txn.store.materialize(slice));
+            let slice = doc.blocks.get_item_clean_start(redone)?;
+            return Some(doc.materialize(slice));
         }
 
-        let mut parent_block = item.parent.as_branch().and_then(|b| b.item);
+        let mut parent_block = item.parent.as_node().and_then(|b| b.item);
         // make sure that parent is redone
         if let Some(mut parent) = parent_block.clone() {
             if parent.is_deleted() {
@@ -454,33 +456,32 @@ impl ItemPtr {
                 if parent.redone.is_none()
                     && (!redo_items.contains(&parent)
                         || parent
-                            .redo(txn, redo_items, items_to_delete, s1, s2)
+                            .redo(doc, state, redo_items, items_to_delete, s1, s2)
                             .is_none())
                 {
                     return None;
                 }
                 let mut redone = parent.redone;
                 while let Some(id) = redone.as_ref() {
-                    parent_block = txn
-                        .store
+                    parent_block = doc
                         .blocks
                         .get_item_clean_start(id)
-                        .map(|slice| txn.store.materialize(slice));
+                        .map(|slice| doc.materialize(slice));
                     redone = parent_block.and_then(|ptr| ptr.redone);
                 }
             }
         }
-        let parent_branch = BranchPtr::from(if let Some(item) = parent_block.as_deref() {
-            if let ItemContent::Type(b) = &item.content {
+        let parent_branch = NodePtr::from(if let Some(item) = parent_block.as_deref() {
+            if let ItemContent::Node(b) = &item.content {
                 b.as_ref()
             } else {
-                item.parent.as_branch().unwrap()
+                item.parent.as_node().unwrap()
             }
         } else {
-            item.parent.as_branch().unwrap()
+            item.parent.as_node().unwrap()
         });
 
-        let mut left = None;
+        let mut left;
         let mut right = None;
         if let Some(sub) = item.parent_sub.as_ref() {
             if item.right.is_some() {
@@ -500,11 +501,11 @@ impl ItemPtr {
                             left = Some(left_right);
                             while let Some(item) = left.as_deref() {
                                 if let Some(id) = item.redone.as_ref() {
-                                    left = match txn.store.blocks.get_item_clean_start(id) {
+                                    left = match doc.blocks.get_item_clean_start(id) {
                                         None => break,
                                         Some(slice) => {
-                                            let ptr = txn.store.materialize(slice);
-                                            txn.merge_blocks.push(ptr.id().clone());
+                                            let ptr = doc.materialize(slice);
+                                            state.merge_blocks.push(ptr.id().clone());
                                             Some(ptr)
                                         }
                                     };
@@ -530,7 +531,7 @@ impl ItemPtr {
             }
 
             if let Some(item) = &left {
-                if item.parent.as_branch() != Some(&parent_branch) {
+                if item.parent.as_node() != Some(&parent_branch) {
                     left = parent_branch.map.get(sub).cloned();
                 }
             }
@@ -542,11 +543,11 @@ impl ItemPtr {
             while let Some(left_item) = left.clone().as_deref() {
                 let mut left_trace = left;
                 while let Some(trace) = left_trace.as_deref() {
-                    let p = trace.parent.as_branch().and_then(|p| p.item);
+                    let p = trace.parent.as_node().and_then(|p| p.item);
                     if parent_block != p {
                         left_trace = if let Some(redone) = trace.redone.as_ref() {
-                            let slice = txn.store.blocks.get_item_clean_start(redone);
-                            slice.map(|s| txn.store.materialize(s))
+                            let slice = doc.blocks.get_item_clean_start(redone);
+                            slice.map(|s| doc.materialize(s))
                         } else {
                             None
                         };
@@ -555,7 +556,7 @@ impl ItemPtr {
                     }
                 }
                 if let Some(trace) = left_trace.as_deref() {
-                    let p = trace.parent.as_branch().and_then(|p| p.item);
+                    let p = trace.parent.as_node().and_then(|p| p.item);
                     if parent_block == p {
                         left = left_trace;
                         break;
@@ -568,11 +569,11 @@ impl ItemPtr {
                 let mut right_trace = right;
                 // trace redone until parent matches
                 while let Some(trace) = right_trace.as_deref() {
-                    let p = trace.parent.as_branch().and_then(|p| p.item);
+                    let p = trace.parent.as_node().and_then(|p| p.item);
                     if parent_block != p {
                         right_trace = if let Some(redone) = trace.redone.as_ref() {
-                            let slice = txn.store.blocks.get_item_clean_start(redone);
-                            slice.map(|s| txn.store.materialize(s))
+                            let slice = doc.blocks.get_item_clean_start(redone);
+                            slice.map(|s| doc.materialize(s))
                         } else {
                             None
                         };
@@ -581,7 +582,7 @@ impl ItemPtr {
                     }
                 }
                 if let Some(trace) = right_trace.as_deref() {
-                    let p = trace.parent.as_branch().and_then(|p| p.item);
+                    let p = trace.parent.as_node().and_then(|p| p.item);
                     if parent_block == p {
                         right = right_trace;
                         break;
@@ -591,21 +592,21 @@ impl ItemPtr {
             }
         }
 
-        let next_clock = txn.store.get_local_state();
-        let next_id = ID::new(txn.store.client_id, next_clock);
+        let next_clock = doc.get_local_state();
+        let next_id = ID::new(doc.options.client_id, next_clock);
         let mut redone_item = Item::new(
             next_id,
             left,
             left.map(|p| p.last_id()),
             right,
             right.map(|p| *p.id()),
-            TypePtr::Branch(parent_branch),
+            TypePtr::Node(parent_branch),
             item.parent_sub.clone(),
             item.content.clone(),
         )?;
         item.redone = Some(*redone_item.id());
         redone_item.info.set_keep();
-        txn.integrate_item(redone_item, 0)
+        state.integrate_item(doc, redone_item, 0)
     }
 
     pub(crate) fn keep(&self, keep: bool) {
@@ -619,15 +620,8 @@ impl ItemPtr {
                 } else {
                     item.info.clear_keep();
                 }
-                curr = item.parent.as_branch().and_then(|b| b.item);
+                curr = item.parent.as_node().and_then(|b| b.item);
             }
-        }
-    }
-
-    pub(crate) fn delete_as_cleanup(&self, txn: &mut TransactionMut, is_local: bool) {
-        txn.delete(*self);
-        if is_local {
-            txn.delete_set.insert(*self.id(), self.len());
         }
     }
 
@@ -646,7 +640,7 @@ impl ItemPtr {
         if let Some(parent_sub) = item.parent_sub.as_ref() {
             if item.right.is_none() {
                 // update parent.map
-                if let TypePtr::Branch(mut branch) = item.parent {
+                if let TypePtr::Node(mut branch) = item.parent {
                     branch.map.insert(parent_sub.clone(), new_ptr);
                 }
             }
@@ -688,9 +682,9 @@ impl ItemPtr {
         }
     }
 
-    pub(crate) fn as_branch(self) -> Option<BranchPtr> {
-        if let ItemContent::Type(branch) = &self.content {
-            Some(BranchPtr::from(branch))
+    pub(crate) fn as_node(self) -> Option<NodePtr> {
+        if let ItemContent::Node(branch) = &self.content {
+            Some(NodePtr::from(branch))
         } else {
             None
         }
@@ -767,7 +761,7 @@ impl Item {
         }
         if cant_copy_parent_info {
             match &self.parent {
-                TypePtr::Branch(branch) => {
+                TypePtr::Node(branch) => {
                     if let Some(block) = branch.item {
                         encoder.write_parent_info(false);
                         encoder.write_left_id(block.id());
@@ -807,7 +801,7 @@ impl Item {
         BlockRange::new(self.id, self.len)
     }
 
-    fn trim(&mut self, offset: u32, store: &mut Store) {
+    fn trim(&mut self, offset: u32, store: &mut Doc) {
         // offset could be > 0 only in context of Update::integrate,
         // in such case offset kind in use always means Yjs-compatible offset (utf-16)
         self.id.clock += offset;
@@ -823,7 +817,7 @@ impl Item {
         self.len -= offset;
     }
 
-    fn needs_deletion(&self, parent: BranchPtr) -> bool {
+    fn needs_deletion(&self, parent: NodePtr) -> bool {
         // delete current item if its parent was deleted
         if let Some(item) = parent.item {
             if item.is_deleted() {
@@ -835,36 +829,39 @@ impl Item {
         self.parent_sub.is_some() && self.right.is_some()
     }
 
-    fn integrate_content(&mut self, txn: &mut TransactionMut) {
+    fn integrate_content(&mut self, doc: &mut Doc, state: &mut TransactionState) {
         let self_ptr = ItemPtr::from(&*self);
         match &mut self.content {
             ItemContent::Deleted(len) => {
-                txn.delete_set.insert(self.id, *len);
+                state.delete_set.insert(self.id, *len);
                 self.mark_as_deleted();
             }
-            ItemContent::Doc(parent_doc, doc) => {
-                *parent_doc = Some(txn.doc().clone());
-                {
-                    let mut child_txn = doc.transact_mut();
-                    child_txn.store.parent = Some(self_ptr);
-                }
-                let subdocs = txn.subdocs.get_or_init();
-                subdocs.added.insert(DocAddr::new(doc), doc.clone());
-                if doc.should_load() {
-                    subdocs.loaded.insert(doc.addr(), doc.clone());
+            ItemContent::Doc(parent_doc, options) => {
+                *parent_doc = Some(doc.guid().clone());
+                let doc_guid = options.guid.clone();
+                let should_load = options.should_load;
+                // Subdocs are identified by guid: a newly integrated subdoc overrides
+                // any previously held one with the same guid.
+                let mut subdoc = Box::new(Doc::with_options(options.clone()));
+                subdoc.parent = Some(self_ptr);
+                doc.subdocs.insert(doc_guid.clone(), subdoc);
+                let subdocs = state.subdocs.get_or_init();
+                subdocs.added.insert(doc_guid.clone());
+                if should_load {
+                    subdocs.loaded.insert(doc_guid);
                 }
             }
             ItemContent::Format(_, _) => {
                 // @todo searchmarker are currently unsupported for rich text documents
                 // /** @type {AbstractType<any>} */ (item.parent)._searchMarker = null
-                let mut parent = *self.parent.as_branch().unwrap();
+                let mut parent = *self.parent.as_node().unwrap();
                 parent.has_formatting = true;
             }
-            ItemContent::Type(branch) => {
-                let ptr = BranchPtr::from(branch);
+            ItemContent::Node(branch) => {
+                let ptr = NodePtr::from(branch);
                 #[cfg(feature = "weak")]
                 if let TypeRef::WeakLink(source) = &ptr.type_ref {
-                    source.materialize(txn, ptr);
+                    source.materialize(doc, ptr);
                 }
             }
             _ => {
@@ -874,10 +871,10 @@ impl Item {
     }
 
     #[cfg(feature = "weak")]
-    fn inherit_links(mut curr: ItemPtr, mut left: ItemPtr, txn: &mut TransactionMut) {
+    fn inherit_links(mut curr: ItemPtr, mut left: ItemPtr, doc: &mut Doc) {
         left.info.clear_linked();
         curr.info.set_linked();
-        let all_links = &mut txn.store.linked_by;
+        let all_links = &mut doc.linked_by;
         if let Some(linked_by) = all_links.remove(&left) {
             all_links.insert(curr, linked_by);
         }
@@ -922,7 +919,7 @@ impl Item {
     }
 
     fn resolve_conflict(&mut self, blocks: &mut BlockStore) {
-        let parent = self.parent.as_branch().unwrap();
+        let parent = self.parent.as_node().unwrap();
 
         // set o to the first conflicting item
         let mut o = if let Some(left) = &self.left {
@@ -987,24 +984,33 @@ impl Item {
     }
 }
 
-impl<'doc> TransactionMut<'doc> {
-    pub(crate) fn integrate(&mut self, block: Block, offset: u32) -> Option<ItemPtr> {
+impl TransactionState {
+    pub(crate) fn integrate(
+        &mut self,
+        doc: &mut Doc,
+        block: Block,
+        offset: u32,
+    ) -> Option<ItemPtr> {
         match block {
-            Block::Item(item) => return self.integrate_item(item, offset),
-            Block::GC(gc) => self.integrate_gc(gc, offset),
-            Block::Skip(skip) => self.integrate_skip(skip, offset),
+            Block::Item(item) => return self.integrate_item(doc, item, offset),
+            Block::GC(gc) => self.integrate_gc(doc, gc, offset),
+            Block::Skip(skip) => self.integrate_skip(doc, skip, offset),
         }
         None
     }
 
     /// Integrates current block into block store.
     /// If it returns true, it means that the block should be deleted after being added to a block store.
-    pub(crate) fn integrate_item(&mut self, mut item: Box<Item>, offset: u32) -> Option<ItemPtr> {
+    pub(crate) fn integrate_item(
+        &mut self,
+        doc: &mut Doc,
+        mut item: Box<Item>,
+        offset: u32,
+    ) -> Option<ItemPtr> {
         let mut item_ptr = ItemPtr::from(&*item);
-        let store = &mut *self.store;
-        let encoding = store.offset_kind;
+        let encoding = doc.options.offset_kind;
         if offset > 0 {
-            item.trim(offset, store);
+            item.trim(offset, doc);
         }
 
         // always try to copy over parent_sub from neighbor - this way we can reuse Arc<str> instead
@@ -1016,26 +1022,26 @@ impl<'doc> TransactionMut<'doc> {
         .or(item.parent_sub);
 
         let mut parent = match &item.parent {
-            TypePtr::Branch(branch) => *branch,
+            TypePtr::Node(branch) => *branch,
             TypePtr::Named(name) => {
-                let branch = store.get_or_create_type(name.clone(), TypeRef::Undefined);
-                item.parent = TypePtr::Branch(branch);
+                let branch = doc.get_or_create_type(name.clone(), TypeRef::Undefined);
+                item.parent = TypePtr::Node(branch);
                 branch
             }
             TypePtr::ID(id)
-                if let Some(branch) = store.blocks.get_item(id).and_then(|i| i.as_branch()) =>
+                if let Some(branch) = doc.blocks.get_item(id).and_then(|i| i.as_node()) =>
             {
-                item.parent = TypePtr::Branch(branch);
+                item.parent = TypePtr::Node(branch);
                 branch
             }
             _ => {
-                self.integrate_gc(item.range(), offset);
+                self.integrate_gc(doc, item.range(), offset);
                 return None;
             }
         };
 
         if item.detect_conflict() {
-            item.resolve_conflict(&mut store.blocks);
+            item.resolve_conflict(&mut doc.blocks);
         }
 
         // reconnect left/right + update parent map/start if necessary
@@ -1067,12 +1073,12 @@ impl<'doc> TransactionMut<'doc> {
                 #[cfg(feature = "weak")]
                 if left.info.is_linked() {
                     // inherit links from the block we're overriding
-                    Item::inherit_links(item_ptr, left, self);
+                    Item::inherit_links(item_ptr, left, doc);
                     // since left is being deleted, it will remove
                     // its links from store.linkedBy anyway
                 }
                 // this is the current attribute value of parent. delete right
-                self.delete(left);
+                self.delete(doc, left);
             }
         }
 
@@ -1085,103 +1091,52 @@ impl<'doc> TransactionMut<'doc> {
             #[cfg(feature = "weak")]
             if let (Some(l), Some(r)) = (item.left, item.right) {
                 if l.info.is_linked() || r.info.is_linked() {
-                    crate::types::weak::join_linked_range(item_ptr, self);
+                    crate::weak::join_linked_range(item_ptr, doc);
                 }
             }
         }
         self.insert_set.insert(item.id, item.len);
-        self.store.blocks.push(Block::Item(item));
+        doc.blocks.push(Block::Item(item));
         let item = &mut *item_ptr;
 
-        item.integrate_content(self);
-        self.add_changed_type(parent, item.parent_sub.clone());
+        item.integrate_content(doc, self);
+        self.add_changed_type(doc, parent, item.parent_sub.clone());
 
         #[cfg(feature = "weak")]
         if item.info.is_linked() {
-            if let Some(links) = self.store.linked_by.get(&ItemPtr::from(&*item)).cloned() {
+            if let Some(links) = doc.linked_by.get(&ItemPtr::from(&*item)).cloned() {
                 // notify links about changes
                 for link in links.iter() {
-                    self.add_changed_type(*link, item.parent_sub.clone());
+                    self.add_changed_type(doc, *link, item.parent_sub.clone());
                 }
             }
         }
 
         if item.needs_deletion(parent) {
-            self.delete(item_ptr);
+            self.delete(doc, item_ptr);
         }
 
         Some(item_ptr)
     }
 
-    pub(crate) fn integrate_gc(&mut self, mut gc: BlockRange, offset: u32) {
+    pub(crate) fn integrate_gc(&mut self, doc: &mut Doc, mut gc: BlockRange, offset: u32) {
         if offset > 0 {
             gc.clock += offset;
             gc.len -= offset;
         }
         self.delete_set.insert(gc.id(), gc.len);
         self.insert_set.insert(gc.id(), gc.len);
-        self.store.blocks.push(Block::GC(gc));
+        doc.blocks.push(Block::GC(gc));
     }
 
-    pub(crate) fn integrate_skip(&mut self, mut skip: BlockRange, offset: u32) {
+    pub(crate) fn integrate_skip(&mut self, doc: &mut Doc, mut skip: BlockRange, offset: u32) {
         if offset > 0 {
             skip.clock += offset;
             skip.len -= offset;
         }
-        let blocks = &mut self.store.blocks;
+        let blocks = &mut doc.blocks;
         blocks.skips.insert(skip.id(), skip.len);
         blocks.push(Block::Skip(skip));
-    }
-}
-
-/// A helper structure that's used to precisely describe a location of an [Item] to be inserted in
-/// relation to its neighbors and parent.
-#[derive(Debug)]
-pub(crate) struct ItemPosition {
-    pub parent: TypePtr,
-    pub left: Option<ItemPtr>,
-    pub right: Option<ItemPtr>,
-    pub index: u32,
-    pub current_attrs: Option<Box<Attrs>>,
-}
-
-impl ItemPosition {
-    pub fn forward(&mut self) -> bool {
-        if let Some(right) = self.right.as_deref() {
-            if !right.is_deleted() {
-                match &right.content {
-                    ItemContent::String(_) | ItemContent::Embed(_) => {
-                        self.index += right.len();
-                    }
-                    ItemContent::Format(key, value) => {
-                        let attrs = self.current_attrs.get_or_init();
-                        update_current_attributes(attrs, key, value.as_ref());
-                    }
-                    _ => {}
-                }
-            }
-
-            let new = right.right.clone();
-            self.left = self.right.take();
-            self.right = new;
-
-            return true;
-        }
-        false
-    }
-
-    /// If current `attributes` don't confirm the same keys as the formatting wrapping
-    /// current insert position, they should be unset.
-    pub fn unset_missing(&self, attributes: &mut Attrs) {
-        if let Some(attrs) = self.current_attrs.as_ref() {
-            // if current `attributes` don't confirm the same keys as the formatting wrapping
-            // current insert position, they should be unset
-            for (k, _) in attrs.iter() {
-                if !attributes.contains_key(k) {
-                    attributes.insert(k.clone(), Any::Null);
-                }
-            }
-        }
     }
 }
 
@@ -1367,22 +1322,31 @@ impl BlockRange {
         }
     }
 
+    #[inline]
     pub fn id(&self) -> ID {
         ID::new(self.client, self.clock)
     }
 
     /// Returns an [ID] of the last update fitting into the bounds of current [BlockRange]
+    #[inline]
     pub fn last_id(&self) -> ID {
         ID::new(self.client, self.clock + self.len)
     }
 
+    #[inline]
     pub fn clock_end(&self) -> u32 {
         self.clock + self.len
     }
 
+    #[inline]
     /// Returns a range describing the clocks covered by this [BlockRange].
     pub fn clock_range(&self) -> Range<u32> {
         self.clock..(self.clock + self.len)
+    }
+
+    #[inline]
+    pub fn subrange(&self, range: Range<u32>) -> Self {
+        BlockRange::new(ID::new(self.client, range.start), range.end - range.start)
     }
 
     /// Trim a number of countable elements from the beginning of a current slice.
@@ -1457,7 +1421,8 @@ impl std::fmt::Display for BlockRange {
 }
 
 impl Item {
-    pub(crate) fn new(
+    #[doc(hidden)]
+    pub fn new(
         id: ID,
         left: Option<ItemPtr>,
         origin: Option<ID>,
@@ -1476,11 +1441,6 @@ impl Item {
         if len == 0 {
             return None;
         }
-        let root_name = if let TypePtr::Named(root) = &parent {
-            Some(root.clone())
-        } else {
-            None
-        };
         let mut item = Box::new(Item {
             id,
             len,
@@ -1495,11 +1455,8 @@ impl Item {
             redone: None,
         });
         let item_ptr = ItemPtr::from(&mut item);
-        if let ItemContent::Type(branch) = &mut item.content {
+        if let ItemContent::Node(branch) = &mut item.content {
             branch.item = Some(item_ptr);
-            if branch.name.is_none() {
-                branch.name = root_name;
-            }
         }
         Some(item)
     }
@@ -1519,12 +1476,14 @@ impl Item {
     /// Checks if current item is marked as deleted (tombstoned).
     /// Yrs uses soft item deletion mechanism, which means that deleted values are not physically
     /// erased from memory, but just marked as deleted.
+    #[inline]
     pub fn is_deleted(&self) -> bool {
         self.info.is_deleted()
     }
 
     /// Checks if item content can be considered countable. Countable elements can be split
     /// and joined together.
+    #[inline]
     pub fn is_countable(&self) -> bool {
         self.info.is_countable()
     }
@@ -1535,7 +1494,7 @@ impl Item {
 
     /// Returns a length of a block. For most situation it works like [Item::content_len] with a
     /// difference to a [Text]/[XmlText] contents - in order to achieve compatibility with
-    /// Yjs we need to calculate string length in terms of UTF-16 character encoding.
+    /// Yjs we need to calculate string length in terms of UTF-16 character lib0.
     /// However depending on used [Encoding] scheme we may calculate string length/offsets
     /// differently.
     pub fn len(&self) -> u32 {
@@ -1552,6 +1511,14 @@ impl Item {
         }
     }
 
+    pub fn visible_len(&self, encoding: OffsetKind) -> u32 {
+        if !self.is_deleted() && self.is_countable() {
+            self.content_len(encoding)
+        } else {
+            0
+        }
+    }
+
     /// Returns an ID of the last element that can be considered a part of this item.
     pub fn last_id(&self) -> ID {
         ID::new(self.id.client, self.id.clock + self.len() - 1)
@@ -1561,7 +1528,7 @@ impl Item {
         let info = if self.origin.is_some() { HAS_ORIGIN } else { 0 } // is left null
             | if self.right_origin.is_some() { HAS_RIGHT_ORIGIN } else { 0 } // is right null
             | if self.parent_sub.is_some() { HAS_PARENT_SUB } else { 0 }
-            | (self.content.get_ref_number() & 0b1111);
+            | (self.content.kind() as u8 & 0b1111);
         info
     }
 
@@ -1573,7 +1540,6 @@ impl Item {
                 collector.mark(&self.id);
             } else {
                 self.content = ItemContent::Deleted(len);
-                self.info.clear_countable();
             }
         }
     }
@@ -1601,7 +1567,7 @@ impl SplittableString {
     }
 
     /// Maps given offset onto block offset. This means, that given an `offset` provided
-    /// in given `encoding` we want the output as a UTF-16 compatible offset (required
+    /// in given `lib0` we want the output as a UTF-16 compatible offset (required
     /// by Yjs for compatibility reasons).
     pub(crate) fn block_offset(&self, offset: u32, kind: OffsetKind) -> u32 {
         match kind {
@@ -1752,8 +1718,9 @@ pub enum ItemContent {
     /// Deleted elements also don't contribute to an overall length of containing collection type.
     Deleted(u32),
 
-    /// Sub-document container. Contains weak reference to a parent document and a child document.
-    Doc(Option<Doc>, Doc),
+    /// Sub-document reference. Contains the parent document's guid and the subdocument's
+    /// [Options] (used for serialization). The actual [Doc] is owned by `Doc.subdocs`.
+    Doc(Option<Uuid>, Options),
 
     /// Obsolete: collection of consecutively inserted stringified JSON values.
     JSON(Vec<String>),
@@ -1768,25 +1735,32 @@ pub enum ItemContent {
     /// A chunk of text, usually applied by collaborative text insertion.
     String(SplittableString),
 
-    /// A reference of a branch node. Branch nodes define a complex collection types, such as
+    /// A reference of a branch node. Node nodes define a complex collection types, such as
     /// arrays, maps or XML elements.
-    Type(Box<Branch>),
+    Node(Box<Node>),
 }
 
 impl ItemContent {
+    pub fn as_node(&self) -> Option<NodePtr> {
+        if let ItemContent::Node(node) = self {
+            Some(NodePtr::from(node))
+        } else {
+            None
+        }
+    }
     /// Returns a reference number used to determine a content type.
-    /// It's used during encoding/decoding of a containing block.
-    pub fn get_ref_number(&self) -> u8 {
+    /// It's used during lib0/decoding of a containing block.
+    pub fn kind(&self) -> ContentKind {
         match self {
-            ItemContent::Any(_) => BLOCK_ITEM_ANY_REF_NUMBER,
-            ItemContent::Binary(_) => BLOCK_ITEM_BINARY_REF_NUMBER,
-            ItemContent::Deleted(_) => BLOCK_ITEM_DELETED_REF_NUMBER,
-            ItemContent::Doc(_, _) => BLOCK_ITEM_DOC_REF_NUMBER,
-            ItemContent::JSON(_) => BLOCK_ITEM_JSON_REF_NUMBER,
-            ItemContent::Embed(_) => BLOCK_ITEM_EMBED_REF_NUMBER,
-            ItemContent::Format(_, _) => BLOCK_ITEM_FORMAT_REF_NUMBER,
-            ItemContent::String(_) => BLOCK_ITEM_STRING_REF_NUMBER,
-            ItemContent::Type(_) => BLOCK_ITEM_TYPE_REF_NUMBER,
+            ItemContent::Any(_) => ContentKind::Any,
+            ItemContent::Binary(_) => ContentKind::Binary,
+            ItemContent::Deleted(_) => ContentKind::Deleted,
+            ItemContent::Doc(_, _) => ContentKind::Doc,
+            ItemContent::JSON(_) => ContentKind::JSON,
+            ItemContent::Embed(_) => ContentKind::Embed,
+            ItemContent::Format(_, _) => ContentKind::Format,
+            ItemContent::String(_) => ContentKind::String,
+            ItemContent::Node(_) => ContentKind::Node,
         }
     }
 
@@ -1802,7 +1776,7 @@ impl ItemContent {
             ItemContent::JSON(_) => true,
             ItemContent::Embed(_) => true,
             ItemContent::String(_) => true,
-            ItemContent::Type(_) => true,
+            ItemContent::Node(_) => true,
             ItemContent::Deleted(_) => false,
             ItemContent::Format(_, _) => false,
         }
@@ -1843,6 +1817,15 @@ impl ItemContent {
     /// In cases of counting number of visible elements, `len` method should be used together with
     /// [ItemContent::is_countable].
     ///
+    /// Returns a length of this content measured in the given offset `kind`.
+    #[inline]
+    pub fn len(&self, kind: OffsetKind) -> u32 {
+        match kind {
+            OffsetKind::Bytes => self.len_utf8(),
+            OffsetKind::Utf16 => self.len_utf16(),
+        }
+    }
+
     /// Text strings are counted by UTF-16 code points. See also: [Self::len_utf8].
     pub fn len_utf16(&self) -> u32 {
         match self {
@@ -1896,12 +1879,12 @@ impl ItemContent {
                     buf[0] = Out::Any(Any::from(v.deref()));
                     1
                 }
-                ItemContent::Doc(_, doc) => {
-                    buf[0] = Out::YDoc(doc.clone());
+                ItemContent::Doc(_, opts) => {
+                    buf[0] = Out::Doc(opts.guid.clone());
                     1
                 }
-                ItemContent::Type(c) => {
-                    let branch_ref = BranchPtr::from(c);
+                ItemContent::Node(c) => {
+                    let branch_ref = NodePtr::from(c);
                     buf[0] = branch_ref.into();
                     1
                 }
@@ -1921,10 +1904,24 @@ impl ItemContent {
         let len = self.len_utf16() as usize;
         let mut values = vec![Out::default(); len];
         let read = self.read(0, &mut values);
-        if read == len {
-            values
+        if read == len { values } else { Vec::default() }
+    }
+
+    /// Returns the subdoc guid if this content is a `Doc` variant.
+    pub fn as_subdoc_guid(&self) -> Option<&Uuid> {
+        if let ItemContent::Doc(_, options) = self {
+            Some(&options.guid)
         } else {
-            Vec::default()
+            None
+        }
+    }
+
+    /// Returns the subdoc options if this content is a `Doc` variant.
+    pub fn as_subdoc_options(&self) -> Option<&Options> {
+        if let ItemContent::Doc(_, options) = self {
+            Some(options)
+        } else {
+            None
         }
     }
 
@@ -1934,12 +1931,12 @@ impl ItemContent {
             ItemContent::Any(v) => v.first().map(|a| Out::Any(a.clone())),
             ItemContent::Binary(v) => Some(Out::Any(Any::from(v.deref()))),
             ItemContent::Deleted(_) => None,
-            ItemContent::Doc(_, v) => Some(Out::YDoc(v.clone())),
+            ItemContent::Doc(_, opts) => Some(Out::Doc(opts.guid.clone())),
             ItemContent::JSON(v) => v.first().map(|v| Out::Any(Any::from(v.deref()))),
             ItemContent::Embed(v) => Some(Out::Any(v.clone())),
             ItemContent::Format(_, _) => None,
             ItemContent::String(v) => Some(Out::Any(Any::from(v.clone().as_str()))),
-            ItemContent::Type(c) => Some(BranchPtr::from(c).into()),
+            ItemContent::Node(c) => Some(NodePtr::from(c).into()),
         }
     }
 
@@ -1949,12 +1946,12 @@ impl ItemContent {
             ItemContent::Any(v) => v.last().map(|a| Out::Any(a.clone())),
             ItemContent::Binary(v) => Some(Out::Any(Any::from(v.deref()))),
             ItemContent::Deleted(_) => None,
-            ItemContent::Doc(_, v) => Some(Out::YDoc(v.clone())),
+            ItemContent::Doc(_, opts) => Some(Out::Doc(opts.guid.clone())),
             ItemContent::JSON(v) => v.last().map(|v| Out::Any(Any::from(v.as_str()))),
             ItemContent::Embed(v) => Some(Out::Any(v.clone())),
             ItemContent::Format(_, _) => None,
             ItemContent::String(v) => Some(Out::Any(Any::from(v.as_str()))),
-            ItemContent::Type(c) => Some(BranchPtr::from(c).into()),
+            ItemContent::Node(c) => Some(NodePtr::from(c).into()),
         }
     }
 
@@ -1991,7 +1988,7 @@ impl ItemContent {
                 encoder.write_key(k.as_ref());
                 encoder.write_json(v.as_ref());
             }
-            ItemContent::Type(inner) => {
+            ItemContent::Node(inner) => {
                 inner.type_ref.encode(encoder);
             }
             ItemContent::Any(any) => {
@@ -2000,7 +1997,7 @@ impl ItemContent {
                     encoder.write_any(&any[i as usize]);
                 }
             }
-            ItemContent::Doc(_, doc) => doc.store().options().encode(encoder),
+            ItemContent::Doc(_, opts) => opts.encode(encoder),
         }
     }
 
@@ -2020,7 +2017,7 @@ impl ItemContent {
                 encoder.write_key(k.as_ref());
                 encoder.write_json(v.as_ref());
             }
-            ItemContent::Type(inner) => {
+            ItemContent::Node(inner) => {
                 inner.type_ref.encode(encoder);
             }
             ItemContent::Any(any) => {
@@ -2029,11 +2026,11 @@ impl ItemContent {
                     encoder.write_any(a);
                 }
             }
-            ItemContent::Doc(_, doc) => doc.store().options().encode(encoder),
+            ItemContent::Doc(_, opts) => opts.encode(encoder),
         }
     }
 
-    pub fn decode<D: Decoder>(decoder: &mut D, ref_num: u8) -> Result<Self, Error> {
+    pub fn decode<D: Decoder>(decoder: &mut D, ref_num: u8) -> Result<Self, crate::lib0::Error> {
         match ref_num & 0b1111 {
             BLOCK_ITEM_DELETED_REF_NUMBER => Ok(ItemContent::Deleted(decoder.read_len()?)),
             BLOCK_ITEM_JSON_REF_NUMBER => {
@@ -2056,8 +2053,11 @@ impl ItemContent {
             )),
             BLOCK_ITEM_TYPE_REF_NUMBER => {
                 let type_ref = TypeRef::decode(decoder)?;
-                let inner = Branch::new(type_ref);
-                Ok(ItemContent::Type(inner))
+                let name = match &type_ref {
+                    TypeRef::XmlElement(name) => Some(name.clone()),
+                    _ => None,
+                };
+                Ok(ItemContent::Node(Node::new(name, type_ref)))
             }
             BLOCK_ITEM_ANY_REF_NUMBER => {
                 let len = decoder.read_len()? as usize;
@@ -2074,9 +2074,9 @@ impl ItemContent {
             BLOCK_ITEM_DOC_REF_NUMBER => {
                 let mut options = Options::decode(decoder)?;
                 options.should_load = options.should_load || options.auto_load;
-                Ok(ItemContent::Doc(None, Doc::with_options(options)))
+                Ok(ItemContent::Doc(None, options))
             }
-            _ => Err(Error::UnexpectedValue),
+            _ => Err(crate::lib0::Error::UnexpectedValue),
         }
     }
 
@@ -2142,7 +2142,7 @@ impl ItemContent {
 
     pub(crate) fn gc(&mut self, collector: &mut GCCollector) {
         match self {
-            ItemContent::Type(branch) => {
+            ItemContent::Node(branch) => {
                 let mut curr = branch.start.take();
                 while let Some(mut item) = curr {
                     curr = item.right.clone();
@@ -2169,12 +2169,45 @@ impl Clone for ItemContent {
             ItemContent::Any(array) => ItemContent::Any(array.clone()),
             ItemContent::Binary(bytes) => ItemContent::Binary(bytes.clone()),
             ItemContent::Deleted(len) => ItemContent::Deleted(*len),
-            ItemContent::Doc(store, doc) => ItemContent::Doc(store.clone(), doc.clone()),
+            ItemContent::Doc(parent, opts) => ItemContent::Doc(parent.clone(), opts.clone()),
             ItemContent::JSON(array) => ItemContent::JSON(array.clone()),
             ItemContent::Embed(json) => ItemContent::Embed(json.clone()),
             ItemContent::Format(key, value) => ItemContent::Format(key.clone(), value.clone()),
             ItemContent::String(chunk) => ItemContent::String(chunk.clone()),
-            ItemContent::Type(branch) => ItemContent::Type(Branch::new(branch.type_ref.clone())),
+            ItemContent::Node(branch) => {
+                ItemContent::Node(Node::new(branch.name.clone(), branch.type_ref.clone()))
+            }
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ContentKind {
+    Any = BLOCK_ITEM_ANY_REF_NUMBER,
+    Binary = BLOCK_ITEM_BINARY_REF_NUMBER,
+    Deleted = BLOCK_ITEM_DELETED_REF_NUMBER,
+    Doc = BLOCK_ITEM_DOC_REF_NUMBER,
+    JSON = BLOCK_ITEM_JSON_REF_NUMBER,
+    Embed = BLOCK_ITEM_EMBED_REF_NUMBER,
+    Format = BLOCK_ITEM_FORMAT_REF_NUMBER,
+    String = BLOCK_ITEM_STRING_REF_NUMBER,
+    Node = BLOCK_ITEM_TYPE_REF_NUMBER,
+}
+
+impl ContentKind {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            BLOCK_ITEM_ANY_REF_NUMBER => Some(ContentKind::Any),
+            BLOCK_ITEM_BINARY_REF_NUMBER => Some(ContentKind::Binary),
+            BLOCK_ITEM_DELETED_REF_NUMBER => Some(ContentKind::Deleted),
+            BLOCK_ITEM_DOC_REF_NUMBER => Some(ContentKind::Doc),
+            BLOCK_ITEM_JSON_REF_NUMBER => Some(ContentKind::JSON),
+            BLOCK_ITEM_EMBED_REF_NUMBER => Some(ContentKind::Embed),
+            BLOCK_ITEM_FORMAT_REF_NUMBER => Some(ContentKind::Format),
+            BLOCK_ITEM_STRING_REF_NUMBER => Some(ContentKind::String),
+            BLOCK_ITEM_TYPE_REF_NUMBER => Some(ContentKind::Node),
+            _ => None,
         }
     }
 }
@@ -2190,7 +2223,7 @@ impl std::fmt::Display for Item {
         write!(f, "({}, len: {}", self.id, self.len)?;
         match &self.parent {
             TypePtr::Unknown => {}
-            TypePtr::Branch(b) => {
+            TypePtr::Node(b) => {
                 if let Some(ptr) = b.item.as_ref() {
                     write!(f, ", parent: {}", ptr.id())?;
                 } else {
@@ -2262,7 +2295,7 @@ impl std::fmt::Display for ItemContent {
             ItemContent::Format(k, v) => write!(f, "<{}={}>", k, v),
             ItemContent::Deleted(s) => write!(f, "deleted({})", s),
             ItemContent::Binary(s) => write!(f, "{:?}", s),
-            ItemContent::Type(inner) => match &inner.type_ref {
+            ItemContent::Node(inner) => match &inner.type_ref {
                 TypeRef::Array => {
                     if let Some(ptr) = inner.start {
                         write!(f, "<array(head: {})>", ptr)
@@ -2295,131 +2328,12 @@ impl std::fmt::Display for ItemContent {
                 TypeRef::XmlHook => write!(f, "<xml hook>"),
                 TypeRef::XmlText => write!(f, "<xml text>"),
                 #[cfg(feature = "weak")]
-                TypeRef::WeakLink(s) => write!(f, "<weak({}..{})>", s.quote_start, s.quote_end),
+                TypeRef::WeakLink(s) => write!(f, "<weak({}..{})>", s.start(), s.end()),
                 _ => write!(f, "<undefined type ref>"),
             },
-            ItemContent::Doc(_, doc) => std::fmt::Display::fmt(doc, f),
+            ItemContent::Doc(_, opts) => write!(f, "Doc(guid: {})", opts.guid),
             _ => Ok(()),
         }
-    }
-}
-
-impl std::fmt::Display for ItemPosition {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "(index: {}", self.index)?;
-        if let Some(l) = self.left.as_ref() {
-            write!(f, ", left: {}", l)?;
-        }
-        if let Some(r) = self.right.as_ref() {
-            write!(f, ", right: {}", r)?;
-        }
-        write!(f, ")")
-    }
-}
-
-/// A trait used for preliminary types, that can be inserted into shared Yrs collections.
-pub trait Prelim: Sized {
-    /// Type of a value to be returned as a result of inserting this [Prelim] type instance.
-    /// Use [Unused] if none is necessary.
-    type Return: TryFrom<ItemPtr>;
-
-    /// This method is used to create initial content required in order to create a block item.
-    /// A supplied `ptr` can be used to identify block that is about to be created to store
-    /// the returned content.
-    ///
-    /// Since this method may decide to consume `self` or not, a second optional return parameter
-    /// is used when `self` was not consumed - which is the case for complex types creation such as
-    /// YMap or YArray. In such case it will be passed later on to [Self::integrate] method.
-    fn into_content(self, txn: &mut TransactionMut) -> (ItemContent, Option<Self>);
-
-    /// Method called once an original item filled with content from [Self::into_content] has been
-    /// added to block store. This method is used by complex types such as maps or arrays to append
-    /// the original contents of prelim struct into YMap, YArray etc.
-    fn integrate(self, txn: &mut TransactionMut, inner_ref: BranchPtr);
-}
-
-impl<T> Prelim for T
-where
-    T: Into<Any>,
-{
-    type Return = Unused;
-
-    fn into_content(self, _txn: &mut TransactionMut) -> (ItemContent, Option<Self>) {
-        let value: Any = self.into();
-        (ItemContent::Any(vec![value]), None)
-    }
-
-    fn integrate(self, _txn: &mut TransactionMut, _inner_ref: BranchPtr) {}
-}
-
-#[derive(Debug)]
-pub(crate) struct PrelimString(pub SmallString<[u8; 8]>);
-
-impl Prelim for PrelimString {
-    type Return = Unused;
-
-    fn into_content(self, _txn: &mut TransactionMut) -> (ItemContent, Option<Self>) {
-        (ItemContent::String(self.0.into()), None)
-    }
-
-    fn integrate(self, _txn: &mut TransactionMut, _inner_ref: BranchPtr) {}
-}
-
-/// Empty type marker, which can be used by a [Prelim] trait implementations when no integrated
-/// value should be returned after prelim type has been integrated as a result of insertion.
-#[repr(transparent)]
-pub struct Unused;
-
-impl TryFrom<ItemPtr> for Unused {
-    type Error = ItemPtr;
-
-    #[inline(always)]
-    fn try_from(_: ItemPtr) -> Result<Self, Self::Error> {
-        Ok(Unused)
-    }
-}
-
-/// Prelim container for types passed over to [Text::insert_embed] and [Text::insert_embed_with_attributes] methods.
-#[derive(Debug)]
-pub enum EmbedPrelim<T> {
-    Primitive(Any),
-    Shared(T),
-}
-
-impl<T> Prelim for EmbedPrelim<T>
-where
-    T: Prelim,
-{
-    type Return = T::Return;
-
-    fn into_content(self, txn: &mut TransactionMut) -> (ItemContent, Option<Self>) {
-        match self {
-            EmbedPrelim::Primitive(any) => (ItemContent::Embed(any), None),
-            EmbedPrelim::Shared(prelim) => {
-                let (branch, content) = prelim.into_content(txn);
-                let carrier = if let Some(carrier) = content {
-                    Some(EmbedPrelim::Shared(carrier))
-                } else {
-                    None
-                };
-                (branch, carrier)
-            }
-        }
-    }
-
-    fn integrate(self, txn: &mut TransactionMut, inner_ref: BranchPtr) {
-        if let EmbedPrelim::Shared(carrier) = self {
-            carrier.integrate(txn, inner_ref)
-        }
-    }
-}
-
-impl<T> From<T> for EmbedPrelim<T>
-where
-    T: Into<Any>,
-{
-    fn from(value: T) -> Self {
-        EmbedPrelim::Primitive(value.into())
     }
 }
 
@@ -2444,8 +2358,11 @@ impl std::fmt::Display for ItemPtr {
 
 #[cfg(test)]
 mod test {
-    use crate::block::{split_str, SplittableString};
-    use crate::doc::OffsetKind;
+    use crate::Doc;
+    use crate::block::{ClientID, ItemContent, SplittableString, split_str};
+    use crate::doc::{OffsetKind, Options};
+    use crate::node::NodePtr;
+    use crate::test_utils::exchange_updates;
     use std::ops::Deref;
 
     #[test]
@@ -2486,5 +2403,85 @@ mod test {
         let (a, b) = split_str(&s, 18, OffsetKind::Utf16);
         assert_eq!(a, "Zażółć gęślą jaźń\u{FFFD}");
         assert_eq!(b, "\u{FFFD}ありがとうございます");
+    }
+
+    fn utf16_doc(client_id: u64) -> Doc {
+        Doc::with_options(Options {
+            client_id: ClientID::new(client_id),
+            offset_kind: OffsetKind::Utf16,
+            ..Options::default()
+        })
+    }
+
+    /// Asserts that every item's `len` is its content's UTF-16 length.
+    fn assert_item_lengths_match_content(doc: &Doc, name: &str) {
+        let txn = doc.transact();
+        let text = NodePtr::from(txn.node(name).unwrap().as_ref());
+        let mut ptr = text.start;
+        while let Some(item) = ptr {
+            assert_eq!(
+                item.len,
+                item.content.len_utf16(),
+                "item {item}: len differs from its content's UTF-16 length"
+            );
+            ptr = item.right;
+        }
+    }
+
+    #[test]
+    fn utf16_item_len_matches_content() {
+        // 1-, 2-, 3- and 4-byte characters, so that neither the byte length nor the number of
+        // chars equals the UTF-16 length
+        let unit = "aé😀あ"; // 5 UTF-16 code units
+        let mut d1 = utf16_doc(1);
+        let mut d2 = utf16_doc(2);
+        {
+            let mut txn = d1.transact_mut();
+            let mut t1 = txn.node_mut("text").unwrap();
+            t1.insert_text(0, &unit.repeat(10));
+            t1.insert_text(4, "x"); // splits after a 😀
+            t1.insert_text(9, "x"); // splits inside a surrogate pair
+            t1.insert_text(1, "😀"); // splits after an a
+            t1.remove(20, 7); // ends inside a surrogate pair
+            t1.remove(12, 1); // one of the halves left by the split above
+        }
+        assert_item_lengths_match_content(&d1, "text");
+        // typed at the end one transaction at a time: the run is squashed into one item
+        for _ in 0..20 {
+            let mut txn = d1.transact_mut();
+            let mut t1 = txn.node_mut("text").unwrap();
+            let end = t1.len();
+            t1.insert_text(end, "é😀");
+        }
+        assert_item_lengths_match_content(&d1, "text");
+        {
+            let txn = d1.transact();
+            let text = NodePtr::from(txn.node("text").unwrap().as_ref());
+            let mut last = text.start;
+            while let Some(next) = last.and_then(|item| item.right) {
+                last = Some(next);
+            }
+            let last = last.unwrap();
+            match &last.content {
+                ItemContent::String(s) => {
+                    assert_eq!(s.as_str(), "é😀".repeat(20), "squashed run")
+                }
+                other => panic!("expected a string item, got {other}"),
+            }
+            assert_eq!(last.len, 60);
+        }
+
+        let expected = d1.transact().node("text").unwrap().to_string();
+        assert_eq!(
+            d1.transact().node("text").unwrap().len(),
+            expected.encode_utf16().count() as u32
+        );
+        exchange_updates(&mut [&mut d1, &mut d2]);
+        assert_item_lengths_match_content(&d2, "text");
+        assert_eq!(d2.transact().node("text").unwrap().to_string(), expected);
+        assert_eq!(
+            d2.transact().node("text").unwrap().len(),
+            d1.transact().node("text").unwrap().len()
+        );
     }
 }
