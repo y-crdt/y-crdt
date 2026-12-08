@@ -650,7 +650,13 @@ where
         undoing: bool,
         origin: Origin,
     ) -> bool {
+        // The items to re-create, for lookups (`ItemPtr::redo` asks whether a deleted parent is
+        // among them), and the same items in the order they were found in, which is the order
+        // of their IDs, for the walk. A walk over the set itself would follow its hash order,
+        // which differs between processes, and the re-created items would take their clocks in
+        // a different order each time: the same undo or redo would write different bytes.
         let mut to_redo = HashSet::<ItemPtr>::new();
+        let mut to_redo_ordered = Vec::<ItemPtr>::new();
         let mut to_delete = Vec::<ItemPtr>::new();
         let mut change_performed = false;
 
@@ -680,12 +686,14 @@ where
                     && !item.insertions.contains(ptr.id())
                 // Never redo structs in stackItem.insertions because they were created and deleted in the same capture interval.
                 {
-                    to_redo.insert(ptr);
+                    if to_redo.insert(ptr) {
+                        to_redo_ordered.push(ptr);
+                    }
                 }
             }
         }
 
-        for &ptr in to_redo.iter() {
+        for &ptr in to_redo_ordered.iter() {
             let mut ptr = ptr;
             change_performed |= ptr
                 .redo(&mut txn, &to_redo, &item.insertions, stack, other)
@@ -2355,5 +2363,88 @@ mod test {
 
         let offset = pos.get_offset(&doc.transact()).unwrap();
         assert_eq!(offset.index, 5, "Yjs resolves the same position to 5");
+    }
+
+    #[test]
+    fn undo_and_redo_recreate_items_in_the_order_of_their_ids() {
+        // The same document, built the same way, must give the same bytes after an undo or a
+        // redo that re-creates several items, in this process and in any other: the re-created
+        // items take their clocks in the order of the IDs they were deleted at, as in Yjs, whose
+        // `itemsToRedo` is an insertion-ordered `Set`.
+        let mut first = None;
+        for _ in 0..20 {
+            let encoded = recreate_items_once();
+            match &first {
+                None => first = Some(encoded),
+                Some(first) => assert_eq!(first, &encoded),
+            }
+        }
+    }
+
+    fn recreate_items_once() -> Vec<u8> {
+        const N: u32 = 16;
+        let doc = Doc::with_client_id(1);
+        let array = doc.get_or_insert_array("array");
+        let mut mgr = UndoManager::new();
+        mgr.expand_scope(&doc, &array);
+        // The clocks of the maps in `array`, by index, and those of their entries.
+        let clocks = |doc: &Doc| -> (Vec<u32>, Vec<u32>) {
+            let txn = doc.transact();
+            let mut maps = Vec::new();
+            let mut entries = Vec::new();
+            for value in array.iter(&txn) {
+                let Out::YMap(map) = value else {
+                    panic!("not a map: {:?}", value)
+                };
+                maps.push(map.as_ref().item.unwrap().id().clock);
+                let entry = map.as_ref().map.get("k").unwrap();
+                entries.push(entry.id().clock);
+            }
+            (maps, entries)
+        };
+        // Each map's entry is re-created after the map, and the maps in their order.
+        let assert_in_order = |doc: &Doc| {
+            let (maps, entries) = clocks(doc);
+            assert_eq!(maps.len(), N as usize);
+            assert!(maps.windows(2).all(|w| w[0] < w[1]), "maps: {:?}", maps);
+            assert!(
+                maps.iter().zip(entries.iter()).all(|(m, e)| m < e),
+                "maps: {:?}, entries: {:?}",
+                maps,
+                entries
+            );
+            assert!(
+                entries.windows(2).all(|w| w[0] < w[1]),
+                "entries: {:?}",
+                entries
+            );
+        };
+
+        // A step that inserts N maps, each an item of its own with an entry.
+        {
+            let mut txn = doc.transact_mut();
+            for i in 0..N {
+                array.push_back(&mut txn, MapPrelim::from([("k", i)]));
+            }
+        }
+        mgr.reset();
+        // A step that removes them.
+        array.remove_range(&mut doc.transact_mut(), 0, N);
+        mgr.reset();
+        assert_eq!(array.len(&doc.transact()), 0);
+
+        // Undoing the removal re-creates the maps and their entries.
+        assert!(mgr.undo_blocking());
+        assert_in_order(&doc);
+        // Undoing the insertion deletes the copies; redoing it re-creates them again.
+        assert!(mgr.undo_blocking());
+        assert_eq!(array.len(&doc.transact()), 0);
+        assert!(mgr.redo_blocking());
+        assert_in_order(&doc);
+
+        let encoded = doc
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default());
+        encoded
     }
 }
