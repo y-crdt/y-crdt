@@ -37,12 +37,16 @@ impl BranchPtr {
         subs: HashSet<Option<Arc<str>>>,
     ) -> Option<Event> {
         let e = self.make_event(subs)?;
-        self.observers.trigger(|fun| fun(txn, &e));
+        if let Some(observers) = self.observers.as_deref_mut() {
+            observers.shallow.trigger(|fun| fun(txn, &e));
+        }
         Some(e)
     }
 
     pub(crate) fn trigger_deep(&mut self, txn: &TransactionMut, e: &Events) {
-        self.deep_observers.trigger(|fun| fun(txn, e));
+        if let Some(observers) = self.observers.as_deref_mut() {
+            observers.deep.trigger(|fun| fun(txn, e));
+        }
     }
 }
 
@@ -189,9 +193,17 @@ pub struct Branch {
 
     pub(crate) has_formatting: bool,
 
-    pub(crate) observers: Observer<ObserveFn>,
+    /// Callbacks subscribed to this branch, allocated on the first subscription. Most branches
+    /// (every nested type decoded from an update) are never observed, so keeping the two
+    /// [Observer]s behind one pointer saves their inline size on each of them.
+    pub(crate) observers: Option<Box<BranchObservers>>,
+}
 
-    pub(crate) deep_observers: Observer<DeepObserveFn>,
+/// Shallow and deep observers of a single [Branch].
+#[derive(Default)]
+pub(crate) struct BranchObservers {
+    pub(crate) shallow: Observer<ObserveFn>,
+    pub(crate) deep: Observer<DeepObserveFn>,
 }
 
 #[cfg(feature = "sync")]
@@ -229,8 +241,7 @@ impl Branch {
             item: None,
             name: None,
             type_ref,
-            observers: Observer::default(),
-            deep_observers: Observer::default(),
+            observers: None,
             has_formatting: false,
         })
     }
@@ -503,7 +514,7 @@ impl Branch {
     where
         F: FnMut(&TransactionMut, &Event) + Send + Sync + 'static,
     {
-        self.observers.subscribe(key, Box::new(f))
+        self.observers_mut().shallow.subscribe(key, Box::new(f))
     }
 
     #[cfg(not(feature = "sync"))]
@@ -511,11 +522,14 @@ impl Branch {
     where
         F: FnMut(&TransactionMut, &Event) + 'static,
     {
-        self.observers.subscribe(key, Box::new(f))
+        self.observers_mut().shallow.subscribe(key, Box::new(f))
     }
 
     pub fn unobserve(&mut self, key: &Origin) -> bool {
-        self.observers.unsubscribe(key)
+        match self.observers.as_deref() {
+            Some(observers) => observers.shallow.unsubscribe(key),
+            None => false,
+        }
     }
 
     #[cfg(feature = "sync")]
@@ -523,7 +537,7 @@ impl Branch {
     where
         F: FnMut(&TransactionMut, &Events) + Send + Sync + 'static,
     {
-        self.deep_observers.subscribe(key, Box::new(f))
+        self.observers_mut().deep.subscribe(key, Box::new(f))
     }
 
     #[cfg(not(feature = "sync"))]
@@ -531,11 +545,25 @@ impl Branch {
     where
         F: FnMut(&TransactionMut, &Events) + 'static,
     {
-        self.deep_observers.subscribe(key, Box::new(f))
+        self.observers_mut().deep.subscribe(key, Box::new(f))
     }
 
     pub fn unobserve_deep(&mut self, key: &Origin) -> bool {
-        self.deep_observers.unsubscribe(key)
+        match self.observers.as_deref() {
+            Some(observers) => observers.deep.unsubscribe(key),
+            None => false,
+        }
+    }
+
+    /// Returns `true` if any deep observer is subscribed to this branch.
+    pub(crate) fn has_deep_observers(&self) -> bool {
+        self.observers
+            .as_deref()
+            .map_or(false, |observers| observers.deep.has_subscribers())
+    }
+
+    fn observers_mut(&mut self) -> &mut BranchObservers {
+        self.observers.get_or_insert_with(Box::default)
     }
 
     pub(crate) fn is_parent_of(&self, mut ptr: Option<ItemPtr>) -> bool {
@@ -893,5 +921,96 @@ impl std::fmt::Debug for BranchID {
             BranchID::Nested(id) => write!(f, "{}", id),
             BranchID::Root(name) => write!(f, "'{}'", name),
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use crate::branch::Branch;
+    use crate::types::{DeepObservable, Observable};
+    use crate::updates::decoder::Decode;
+    use crate::{Doc, Map, MapPrelim, MapRef, Out, ReadTxn, Transact, Update};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
+
+    fn branch(map: &MapRef) -> &Branch {
+        map.as_ref()
+    }
+
+    fn nested_map<T: ReadTxn>(txn: &T, map: &MapRef, key: &str) -> MapRef {
+        match map.get(txn, key) {
+            Some(Out::YMap(map)) => map,
+            other => panic!("expected a map under {key}, found {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decoded_branches_allocate_no_observers() {
+        let source = Doc::new();
+        let root = source.get_or_insert_map("root");
+        {
+            let mut txn = source.transact_mut();
+            let nested = root.insert(&mut txn, "nested", MapPrelim::default());
+            nested.insert(&mut txn, "inner", MapPrelim::default());
+        }
+        let update = source
+            .transact()
+            .encode_state_as_update_v1(&Default::default());
+
+        let doc = Doc::new();
+        let root = doc.get_or_insert_map("root");
+        doc.transact_mut()
+            .apply_update(Update::decode_v1(&update).unwrap())
+            .unwrap();
+
+        let txn = doc.transact();
+        let nested = nested_map(&txn, &root, "nested");
+        let inner = nested_map(&txn, &nested, "inner");
+        for map in [&root, &nested, &inner] {
+            assert!(branch(map).observers.is_none());
+        }
+    }
+
+    #[test]
+    fn unobserve_without_subscription() {
+        let doc = Doc::new();
+        let map = doc.get_or_insert_map("map");
+        assert!(!map.unobserve("missing"));
+        assert!(!map.unobserve_deep("missing"));
+        assert!(
+            branch(&map).observers.is_none(),
+            "unobserve allocated observers"
+        );
+    }
+
+    #[test]
+    fn shallow_and_deep_observers_share_lazy_slot() {
+        let doc = Doc::new();
+        let map = doc.get_or_insert_map("map");
+        let shallow = Arc::new(AtomicU32::new(0));
+        let deep = Arc::new(AtomicU32::new(0));
+
+        let s = shallow.clone();
+        map.observe("s", move |_, _| {
+            s.fetch_add(1, Ordering::SeqCst);
+        });
+        assert!(branch(&map).observers.is_some());
+        let d = deep.clone();
+        map.observe_deep("d", move |_, _| {
+            d.fetch_add(1, Ordering::SeqCst);
+        });
+
+        map.insert(&mut doc.transact_mut(), "a", 1);
+        assert_eq!(shallow.load(Ordering::SeqCst), 1);
+        assert_eq!(deep.load(Ordering::SeqCst), 1);
+
+        assert!(map.unobserve("s"));
+        map.insert(&mut doc.transact_mut(), "b", 2);
+        assert_eq!(shallow.load(Ordering::SeqCst), 1);
+        assert_eq!(deep.load(Ordering::SeqCst), 2);
+
+        assert!(map.unobserve_deep("d"));
+        map.insert(&mut doc.transact_mut(), "c", 3);
+        assert_eq!(deep.load(Ordering::SeqCst), 2);
     }
 }
