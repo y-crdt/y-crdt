@@ -1497,7 +1497,7 @@ mod test {
         exchange_updates(&mut [&mut d1, &mut d2]);
 
         let txn = d1.transact();
-        let mut map = IdSet::from_iter([
+        let map = IdSet::from_iter([
             (ClientID::new(1), vec![2..5, 8..20]), // client=1: two partial ranges into the 10-char block
             (ClientID::new(2), vec![3..6]), // client=2: one partial range into the 8-char block
         ]);

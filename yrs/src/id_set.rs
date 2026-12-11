@@ -1214,7 +1214,7 @@ pub(crate) mod test {
         d1.transact_mut().node_mut("test").unwrap().remove(7, 1); // => 'bbccaaa'
 
         let blocks = {
-            let mut txn = d1.transact_mut();
+            let txn = d1.transact_mut();
             let s = txn.snapshot();
 
             let mut blocks = HashSet::new();

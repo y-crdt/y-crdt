@@ -861,7 +861,6 @@ mod test {
     use assert_matches2::assert_matches;
     use std::collections::{BTreeSet, HashSet};
     use std::iter::FromIterator;
-    use std::sync::Arc;
 
     /// Load a subdoc by guid during a transaction.
     fn load_subdoc(txn: &mut TransactionMut, guid: &Uuid) {
@@ -1640,7 +1639,7 @@ mod test {
         }
 
         let txn = doc.transact();
-        for (key, value) in txn.root_refs() {
+        for (key, _) in txn.root_refs() {
             assert!(refs.remove(key));
         }
         assert!(refs.is_empty());
@@ -2406,7 +2405,7 @@ mod test {
             tx.snapshot()
         };
 
-        let s3 = {
+        let _s3 = {
             let mut tx = doc.transact_mut();
             let t3 = init_test_data(&mut tx, ["i", "h", "g"]); // <1#9..11>
             assert_eq!(t3.to_string(), "ghi");

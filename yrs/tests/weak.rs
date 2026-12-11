@@ -4,7 +4,7 @@ use std::ops::RangeBounds;
 use yrs::lib0::Decode;
 use yrs::node::Attrs;
 use yrs::test_utils::{exchange_updates, on_commit};
-use yrs::{Delta, DeltaOptions, Doc, NodeID, NodeRef, Out, Reporter, Transaction, Update};
+use yrs::{Delta, DeltaOptions, Doc, NodeID, Out, Reporter, Transaction, Update};
 
 /// Dereferences a weak `link` living in `doc`.
 fn deref(doc: &Doc, link: &NodeID) -> Option<Out> {

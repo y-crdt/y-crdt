@@ -1,7 +1,7 @@
 use fastrand::Rng;
 use std::collections::HashMap;
 use yrs::lib0::Decode;
-use yrs::node::{Path, PathSegment};
+use yrs::node::Path;
 use yrs::test_utils::{RngExt, exchange_updates, on_commit, run_scenario};
 use yrs::{
     Any, Attribute, ClientID, Delta, Doc, DocHandle, In, NodeRef, Out, StateVector, Transaction,
@@ -742,7 +742,7 @@ fn attributed_content() {
             .unwrap()
             .formatted(&fmt)
             .delta(&DeltaOptions::default())
-    };
+    }
     let inserted = Some(Attribution::insert::<Attribute>([]));
 
     let ids = {

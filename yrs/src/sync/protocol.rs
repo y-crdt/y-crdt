@@ -452,7 +452,7 @@ mod test {
 
     #[test]
     fn protocol_init() {
-        let mut protocol = DefaultProtocol::<Value>::default();
+        let protocol = DefaultProtocol::<Value>::default();
         let mut encoder = EncoderV1::new();
         protocol.start(&mut encoder).unwrap();
         let data = encoder.to_vec();

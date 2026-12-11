@@ -1,7 +1,4 @@
-use std::collections::{HashMap, HashSet};
-use std::iter::FromIterator;
-use std::sync::Arc;
-use yrs::node::{Path, PathSegment};
+use yrs::node::Path;
 use yrs::test_utils::on_commit;
 
 #[test]
@@ -431,7 +428,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use yrs::lib0::Decode;
 use yrs::test_utils::{RngExt, exchange_updates, run_scenario};
 use yrs::{
-    Any, Attribute, Delta, Doc, ID, In, NodeID, Out, StateVector, TransactionMut, Update, any,
+    Any, Attribute, Delta, Doc, In, NodeID, Out, StateVector, TransactionMut, Update, any,
 };
 
 static UNIQUE_NUMBER: AtomicI64 = AtomicI64::new(0);

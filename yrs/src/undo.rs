@@ -608,7 +608,6 @@ impl<M> std::fmt::Display for StackItem<M> {
 #[cfg(test)]
 mod test {
     use std::collections::HashMap;
-    use std::convert::TryInto;
 
     use crate::block::ClientID;
 
@@ -662,7 +661,6 @@ mod test {
     #[test]
     fn undo_text() {
         let mut d1 = Doc::with_client_id(1);
-        let txt1 = NodePtr::from(d1.transact_mut().node_mut("test").unwrap().as_ref());
         let mut mgr = UndoManager::new();
         node(&mut d1, "test", &mut NoReporter, |n| mgr.expand_scope(&n));
 
@@ -866,7 +864,7 @@ mod test {
 
         exchange_updates(&mut [&mut d1, &mut d2]);
 
-        node(&mut d1, "test", &mut NoReporter, |mut array| {
+        node(&mut d1, "test", &mut NoReporter, |array| {
             assert_eq!(
                 array.deserialize::<Vec<i32>>().unwrap(),
                 vec![1, 2, 3, 4, 5, 6]
@@ -875,13 +873,13 @@ mod test {
 
         undo(&mut mgr, &mut d1);
 
-        node(&mut d1, "test", &mut NoReporter, |mut array| {
+        node(&mut d1, "test", &mut NoReporter, |array| {
             assert_eq!(array.deserialize::<Vec<i32>>().unwrap(), vec![4, 5, 6])
         });
 
         redo(&mut mgr, &mut d1);
 
-        node(&mut d1, "test", &mut NoReporter, |mut array| {
+        node(&mut d1, "test", &mut NoReporter, |array| {
             assert_eq!(
                 array.deserialize::<Vec<i32>>().unwrap(),
                 vec![1, 2, 3, 4, 5, 6]
@@ -897,7 +895,7 @@ mod test {
         exchange_updates(&mut [&mut d1, &mut d2]);
 
         undo(&mut mgr, &mut d1);
-        node(&mut d1, "test", &mut NoReporter, |mut array| {
+        node(&mut d1, "test", &mut NoReporter, |array| {
             assert_eq!(array.deserialize::<Vec<i32>>().unwrap(), vec![4, 5, 6]);
         });
 
@@ -928,7 +926,7 @@ mod test {
         node(&mut d1, map.id.clone(), &mut mgr, |mut map| {
             map.insert_attr("a", 1);
         });
-        node(&mut d1, "test", &mut NoReporter, |mut array| {
+        node(&mut d1, "test", &mut NoReporter, |array| {
             assert_eq!(
                 array.deserialize::<Vec<Entry>>().unwrap(),
                 vec![Entry::new(Some(1), None)]
@@ -937,7 +935,7 @@ mod test {
 
         undo(&mut mgr, &mut d1);
 
-        node(&mut d1, "test", &mut NoReporter, |mut array| {
+        node(&mut d1, "test", &mut NoReporter, |array| {
             assert_eq!(
                 array.deserialize::<Vec<Entry>>().unwrap(),
                 vec![Entry::new(None, None)]
@@ -946,7 +944,7 @@ mod test {
 
         undo(&mut mgr, &mut d1);
 
-        node(&mut d1, "test", &mut NoReporter, |mut array| {
+        node(&mut d1, "test", &mut NoReporter, |array| {
             assert_eq!(
                 array.deserialize::<Vec<i32>>().unwrap(),
                 vec![2, 3, 4, 5, 6]
@@ -955,7 +953,7 @@ mod test {
 
         redo(&mut mgr, &mut d1);
 
-        node(&mut d1, "test", &mut NoReporter, |mut array| {
+        node(&mut d1, "test", &mut NoReporter, |array| {
             assert_eq!(
                 array.deserialize::<Vec<Entry>>().unwrap(),
                 vec![Entry::new(None, None)]
