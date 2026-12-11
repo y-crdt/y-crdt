@@ -42,6 +42,16 @@ impl<T> NodeRef<T> {
         self.ptr.id()
     }
 
+    /// Returns the type this node was initialized with.
+    ///
+    /// # Obsolete
+    ///
+    /// This method is only used for legacy API (MapRef, ArrayRef, TextRef etc.). Modern yrs uses
+    /// a single type [NodeRef] for all collection kinds.
+    pub fn type_ref(&self) -> &TypeRef {
+        self.ptr.type_ref()
+    }
+
     /// A view of this node rendered through a formatter `fmt`.
     pub fn formatted<'f, F: DeltaFormatter>(&self, fmt: &'f F) -> Formatted<'f, &Self, F> {
         Formatted { node: self, fmt }
