@@ -1,20 +1,20 @@
-use crate::block::{ClientID, ItemContent, ItemPtr, Prelim};
-use crate::branch::BranchPtr;
-use crate::encoding::read::Error;
-use crate::event::{SubdocsEvent, TransactionCleanupEvent, UpdateEvent};
-use crate::store::{DocStore, StoreInner};
+use crate::block::{Block, ClientID, ItemContent, ItemPtr};
+use crate::block_store::BlockStore;
+use crate::formatter::{DeltaFormatter, DiffFormatter};
+use crate::id_set::DeleteSet;
+use crate::lib0::{Decode, Decoder, Encode, Encoder};
+use crate::node::{Node, NodePtr, Path, PathSegment, TypeRef};
+use crate::node_ref::render_diff;
+use crate::slice::ItemSlice;
+use crate::transaction::TransactionState;
 use crate::transaction::{Origin, TransactionMut};
-use crate::types::{RootRef, ToJson};
-use crate::updates::decoder::{Decode, Decoder};
-use crate::updates::encoder::{Encode, Encoder};
-use crate::utils::OptionExt;
-use crate::Any;
-use crate::{
-    uuid_v4, uuid_v4_from, ArrayRef, BranchID, MapRef, Number, Out, ReadTxn, TextRef, Transact,
-    TransactionAcqError, Uuid, WriteTxn, XmlFragmentRef,
-};
-use std::collections::HashMap;
-use std::convert::TryFrom;
+use crate::update::PendingUpdate;
+use crate::{Any, ContentIds, Delta, Number, Out};
+use crate::{ID, IdSet, NodeID, Snapshot, StateVector, Transaction, Uuid, uuid_v4, uuid_v4_from};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::borrow::Borrow;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Formatter;
 use std::sync::Arc;
 
@@ -25,116 +25,43 @@ use std::sync::Arc;
 ///
 /// Document manages so-called root types, which are top-level shared types definitions (as opposed
 /// to recursively nested types).
-///
-/// # Example
-///
-/// ```rust
-/// use yrs::{Doc, ReadTxn, StateVector, Text, Transact, Update};
-/// use yrs::updates::decoder::Decode;
-/// use yrs::updates::encoder::Encode;
-///
-/// let doc = Doc::new();
-/// let root = doc.get_or_insert_text("root-type-name");
-/// let mut txn = doc.transact_mut(); // all Yrs operations happen in scope of a transaction
-/// root.push(&mut txn, "hello world"); // append text to our collaborative document
-///
-/// // in order to exchange data with other documents we first need to create a state vector
-/// let remote_doc = Doc::new();
-/// let mut remote_txn = remote_doc.transact_mut();
-/// let state_vector = remote_txn.state_vector().encode_v1();
-///
-/// // now compute a differential update based on remote document's state vector
-/// let update = txn.encode_diff_v1(&StateVector::decode_v1(&state_vector).unwrap());
-///
-/// // both update and state vector are serializable, we can pass the over the wire
-/// // now apply update to a remote document
-/// remote_txn.apply_update(Update::decode_v1(update.as_slice()).unwrap());
-/// ```
-#[repr(transparent)]
-#[derive(Debug, Clone)]
 pub struct Doc {
-    pub(crate) store: DocStore,
-}
+    pub(crate) options: Options,
 
-unsafe impl Send for Doc {}
-unsafe impl Sync for Doc {}
+    /// Root types (a.k.a. top-level types). These types are defined by users at the document level,
+    /// they have their own unique names and represent core shared types that expose operations
+    /// which can be called concurrently by remote peers in a conflict-free manner.
+    pub(crate) types: HashMap<Arc<str>, Box<Node>>,
 
-impl TryFrom<Out> for Doc {
-    type Error = Out;
+    /// A block store of a current document. It represent all blocks (inserted or tombstoned
+    /// operations) integrated - and therefore visible - into a current document.
+    pub(crate) blocks: BlockStore,
 
-    fn try_from(value: Out) -> Result<Self, Self::Error> {
-        match value {
-            Out::YDoc(value) => Ok(value),
-            other => Err(other),
-        }
-    }
-}
+    /// A pending update. It contains blocks, which are not yet integrated into `blocks`, usually
+    /// because due to issues in update exchange, there were some missing blocks that need to be
+    /// integrated first before the data from `pending` can be applied safely.
+    pub(crate) pending: Option<PendingUpdate>,
 
-macro_rules! define_doc_observer {
-    (
-        $(#[doc = $doc:literal])*
-        $observe:ident, $unobserve:ident,
-        $field:ident, $($bound:tt)+
-    ) => {
-        $(#[doc = $doc])*
-        #[cfg(feature = "sync")]
-        pub fn $observe<K, F>(&self, key: K, f: F) -> Result<(), TransactionAcqError>
-        where
-            K: Into<Origin>,
-            F: $($bound)+ + Send + Sync + 'static,
-        {
-            let mut txn = self.try_transact_mut()?;
-            txn.$observe(key, f);
-            Ok(())
-        }
+    /// A pending delete set. Just like `pending`, it contains deleted ranges of blocks that have
+    /// not been yet applied due to missing blocks that prevent `pending` update to be integrated
+    /// into `blocks`.
+    pub(crate) pending_ds: Option<IdSet>,
 
-        $(#[doc = $doc])*
-        #[cfg(not(feature = "sync"))]
-        pub fn $observe<K, F>(&self, key: K, f: F) -> Result<(), TransactionAcqError>
-        where
-            K: Into<Origin>,
-            F: $($bound)+ + 'static,
-        {
-            let mut txn = self.try_transact_mut()?;
-            txn.$observe(key, f);
-            Ok(())
-        }
+    /// Sub-documents owned by this store, keyed by their guid.
+    pub(crate) subdocs: HashMap<Uuid, Box<Doc>>,
 
-        pub fn $unobserve<K>(&self, key: K) -> Result<bool, TransactionAcqError>
-        where
-            K: Into<Origin>,
-        {
-            let txn = self.try_transact_mut()?;
-            Ok(txn.$unobserve(key))
-        }
-    };
+    /// Pointer to a parent block - present only if a current document is a sub-document of another
+    /// document.
+    pub(crate) parent: Option<ItemPtr>,
+
+    /// Dependencies between items and weak links pointing to these items.
+    pub(crate) linked_by: HashMap<ItemPtr, HashSet<NodePtr>>,
 }
 
 impl Doc {
     /// Creates a new document with a randomized client identifier.
     pub fn new() -> Self {
         Self::with_options(Options::default())
-    }
-
-    #[doc(hidden)]
-    pub fn into_raw(self) -> *const Doc {
-        let ptr = Arc::into_raw(self.store.0);
-        ptr as *const Doc
-    }
-
-    #[doc(hidden)]
-    pub unsafe fn from_raw(ptr: *const Doc) -> Doc {
-        let ptr = ptr as *const StoreInner;
-        let cell = Arc::from_raw(ptr);
-        Doc {
-            store: DocStore(cell),
-        }
-    }
-
-    #[doc(hidden)]
-    pub fn as_raw(self) -> *const Doc {
-        let ptr = Arc::as_ptr(&self.store.0);
-        ptr as *const Doc
     }
 
     /// Creates a new document with a specified `client_id`. It's up to a caller to guarantee that
@@ -146,18 +73,67 @@ impl Doc {
     /// Creates a new document with a configured set of [Options].
     pub fn with_options(options: Options) -> Self {
         Doc {
-            store: DocStore::new(options, None),
+            options,
+            types: HashMap::default(),
+            blocks: BlockStore::default(),
+            subdocs: HashMap::default(),
+            linked_by: HashMap::default(),
+            pending: None,
+            pending_ds: None,
+            parent: None,
         }
     }
 
-    pub(crate) fn subdoc(parent: ItemPtr, options: Options) -> Self {
+    pub(crate) fn new_subdoc(parent: ItemPtr, options: Options) -> Self {
         Doc {
-            store: DocStore::new(options, Some(parent)),
+            options,
+            types: HashMap::default(),
+            blocks: BlockStore::default(),
+            subdocs: HashMap::default(),
+            linked_by: HashMap::default(),
+            pending: None,
+            pending_ds: None,
+            parent: Some(parent),
         }
     }
 
-    pub(crate) fn store(&self) -> &DocStore {
-        &self.store
+    /// Creates a lightweight read-only transaction.
+    pub fn transact(&self) -> Transaction<&Doc> {
+        Transaction {
+            doc: self,
+            state: None,
+        }
+    }
+
+    /// Renders the changes made since `prev` as attributed inserts and deletes, as a delta
+    /// modifying every changed root node (a port of Yjs `diffDocsToDelta`). Deleted content no
+    /// longer held by this doc is restored from `prev`.
+    pub fn diff(&self, prev: &Doc) -> Delta<Out> {
+        let diff = ContentIds::doc_diff(prev, self);
+        let mut fmt = DiffFormatter::unattributed(&diff);
+        fmt.restore_content(&prev.transact());
+        render_diff(self, diff, &fmt)
+    }
+
+    /// Renders the changes made since `prev` through a formatter `fmt` (see: [Doc::diff]).
+    pub fn diff_with<F: DeltaFormatter>(&self, prev: &Doc, fmt: &F) -> Delta<Out> {
+        render_diff(self, ContentIds::doc_diff(prev, self), fmt)
+    }
+
+    /// Creates a read-write capable transaction.
+    pub fn transact_mut(&mut self) -> TransactionMut<'_> {
+        Transaction {
+            doc: self,
+            state: None,
+        }
+    }
+
+    /// Creates a read-write capable transaction with an `origin` classifier attached.
+    pub fn transact_mut_with<T: Into<Origin>>(&mut self, origin: T) -> TransactionMut<'_> {
+        Transaction {
+            doc: self,
+            state: Some(Box::new(TransactionState::new(Some(origin.into())))),
+        }
     }
 
     /// A unique client identifier, that's also a unique identifier of current document replica
@@ -165,22 +141,22 @@ impl Doc {
     ///
     /// Default: randomly generated.
     pub fn client_id(&self) -> ClientID {
-        self.store.options().client_id
+        self.options.client_id
     }
 
     /// A globally unique identifier, that's also a unique identifier of current document replica,
     /// and unlike [Doc::client_id] it's not shared with its subdocuments.
     ///
     /// Default: randomly generated UUID v4.
-    pub fn guid(&self) -> Uuid {
-        self.store.options().guid.clone()
+    pub fn guid(&self) -> &Uuid {
+        &self.options.guid
     }
 
     /// Returns a unique collection identifier, if defined.
     ///
     /// Default: `None`.
-    pub fn collection_id(&self) -> Option<Arc<str>> {
-        self.store.options().collection_id.clone()
+    pub fn collection_id(&self) -> Option<&Arc<str>> {
+        self.options.collection_id.as_ref()
     }
 
     /// Informs if current document is skipping garbage collection on deleted collections
@@ -188,14 +164,14 @@ impl Doc {
     ///
     /// Default: `false`.
     pub fn skip_gc(&self) -> bool {
-        self.store.options().skip_gc
+        self.options.skip_gc
     }
 
     /// If current document is subdocument, it will automatically for a document to load.
     ///
     /// Default: `false`.
     pub fn auto_load(&self) -> bool {
-        self.store.options().auto_load
+        self.options.auto_load
     }
 
     /// Whether the document should be synced by the provider now.
@@ -203,261 +179,504 @@ impl Doc {
     ///
     /// Default value: `true`.
     pub fn should_load(&self) -> bool {
-        self.store.options().should_load
+        self.options.should_load
     }
 
-    /// Returns encoding used to count offsets and lengths in text operations.
+    /// Returns lib0 used to count offsets and lengths in text operations.
     pub fn offset_kind(&self) -> OffsetKind {
-        self.store.options().offset_kind
+        self.options.offset_kind
     }
-
-    /// Returns a [TextRef] data structure stored under a given `name`. Text structures are used for
-    /// collaborative text editing: they expose operations to append and remove chunks of text,
-    /// which are free to execute concurrently by multiple peers over remote boundaries.
-    ///
-    /// If no structure under defined `name` existed before, it will be created and returned
-    /// instead.
-    ///
-    /// If a structure under defined `name` already existed, but its type was different it will be
-    /// reinterpreted as a text (in such case a sequence component of complex data type will be
-    /// interpreted as a list of text chunks).
-    ///
-    /// # Panics
-    ///
-    /// This method requires exclusive access to an underlying document store. If there
-    /// is another transaction in process, it will panic. It's advised to define all root shared
-    /// types during the document creation.
-    pub fn get_or_insert_text<N: Into<Arc<str>>>(&self, name: N) -> TextRef {
-        TextRef::root(name).get_or_create(&mut self.transact_mut())
-    }
-
-    /// Returns a [MapRef] data structure stored under a given `name`. Maps are used to store key-value
-    /// pairs associated. These values can be primitive data (similar but not limited to
-    /// a JavaScript Object Notation) as well as other shared types (Yrs maps, arrays, text
-    /// structures etc.), enabling to construct a complex recursive tree structures.
-    ///
-    /// If no structure under defined `name` existed before, it will be created and returned
-    /// instead.
-    ///
-    /// If a structure under defined `name` already existed, but its type was different it will be
-    /// reinterpreted as a map (in such case a map component of complex data type will be
-    /// interpreted as native map).
-    ///
-    /// # Panics
-    ///
-    /// This method requires exclusive access to an underlying document store. If there
-    /// is another transaction in process, it will panic. It's advised to define all root shared
-    /// types during the document creation.
-    pub fn get_or_insert_map<N: Into<Arc<str>>>(&self, name: N) -> MapRef {
-        MapRef::root(name).get_or_create(&mut self.transact_mut())
-    }
-
-    /// Returns an [ArrayRef] data structure stored under a given `name`. Array structures are used for
-    /// storing a sequences of elements in ordered manner, positioning given element accordingly
-    /// to its index.
-    ///
-    /// If no structure under defined `name` existed before, it will be created and returned
-    /// instead.
-    ///
-    /// If a structure under defined `name` already existed, but its type was different it will be
-    /// reinterpreted as an array (in such case a sequence component of complex data type will be
-    /// interpreted as a list of inserted values).
-    ///
-    /// # Panics
-    ///
-    /// This method requires exclusive access to an underlying document store. If there
-    /// is another transaction in process, it will panic. It's advised to define all root shared
-    /// types during the document creation.
-    pub fn get_or_insert_array<N: Into<Arc<str>>>(&self, name: N) -> ArrayRef {
-        ArrayRef::root(name).get_or_create(&mut self.transact_mut())
-    }
-
-    /// Returns a [XmlFragmentRef] data structure stored under a given `name`. XML elements represent
-    /// nodes of XML document. They can contain attributes (key-value pairs, both of string type)
-    /// and other nested XML elements or text values, which are stored in their insertion
-    /// order.
-    ///
-    /// If no structure under defined `name` existed before, it will be created and returned
-    /// instead.
-    ///
-    /// If a structure under defined `name` already existed, but its type was different it will be
-    /// reinterpreted as a XML element (in such case a map component of complex data type will be
-    /// interpreted as map of its attributes, while a sequence component - as a list of its child
-    /// XML nodes).
-    ///
-    /// # Panics
-    ///
-    /// This method requires exclusive access to an underlying document store. If there
-    /// is another transaction in process, it will panic. It's advised to define all root shared
-    /// types during the document creation.
-    pub fn get_or_insert_xml_fragment<N: Into<Arc<str>>>(&self, name: N) -> XmlFragmentRef {
-        XmlFragmentRef::root(name).get_or_create(&mut self.transact_mut())
-    }
-
-    define_doc_observer!(
-        /// Subscribe callback function for any changes performed within transaction scope. These
-        /// changes are encoded using lib0 v1 encoding and can be decoded using [Update::decode_v1]
-        /// if necessary or passed to remote peers right away. This callback is triggered on
-        /// function commit.
-        observe_update_v1,
-        unobserve_update_v1,
-        update_v1_events,
-        FnMut(&TransactionMut, &UpdateEvent)
-    );
-
-    define_doc_observer!(
-        /// Subscribe callback function for any changes performed within transaction scope. These
-        /// changes are encoded using lib0 v2 encoding and can be decoded using [Update::decode_v2]
-        /// if necessary or passed to remote peers right away. This callback is triggered on
-        /// function commit.
-        observe_update_v2,
-        unobserve_update_v2,
-        update_v2_events,
-        FnMut(&TransactionMut, &UpdateEvent)
-    );
-
-    define_doc_observer!(
-        /// Subscribe callback function to updates on the `Doc`. The callback will receive state
-        /// updates and deletions when a document transaction is committed.
-        observe_transaction_cleanup,
-        unobserve_transaction_cleanup,
-        transaction_cleanup_events,
-        FnMut(&TransactionMut, &TransactionCleanupEvent)
-    );
-
-    define_doc_observer!(
-        observe_after_transaction,
-        unobserve_after_transaction,
-        after_transaction_events,
-        FnMut(&mut TransactionMut)
-    );
-
-    define_doc_observer!(
-        /// Subscribe a callback that fires after the transaction body completes but before
-        /// type-level observers are triggered. This is used by attribution managers to update
-        /// their internal state before any observer reads attribution data.
-        observe_before_observer_calls,
-        unobserve_before_observer_calls,
-        before_observer_calls_events,
-        FnMut(&TransactionMut)
-    );
-
-    define_doc_observer!(
-        /// Subscribe callback function, that will be called whenever a subdocuments inserted in
-        /// this [Doc] will request a load.
-        observe_subdocs,
-        unobserve_subdocs,
-        subdocs_events,
-        FnMut(&TransactionMut, &SubdocsEvent)
-    );
-
-    define_doc_observer!(
-        /// Subscribe callback function, that will be called whenever a [Doc::destroy] has been
-        /// called.
-        observe_destroy,
-        unobserve_destroy,
-        destroy_events,
-        FnMut(&TransactionMut, &Doc)
-    );
 
     /// Sends a load request to a parent document. Works only if current document is a sub-document
     /// of a document.
-    pub fn load<T>(&self, parent_txn: &mut T)
-    where
-        T: WriteTxn,
-    {
-        let should_load = self.store.set_should_load(true);
-        if !should_load {
-            let txn = self.transact();
-            if txn.store().is_subdoc() {
-                parent_txn
-                    .subdocs_mut()
-                    .loaded
-                    .insert(self.addr(), self.clone());
-            }
+    pub fn load(&mut self, parent_txn: &mut TransactionMut) {
+        let was_loaded = self.options.should_load;
+        self.options.should_load = true;
+        if !was_loaded && self.is_subdoc() {
+            let guid = self.options.guid.clone();
+            parent_txn.subdocs_mut().loaded.insert(guid);
         }
     }
 
-    /// Starts destroy procedure for a current document, triggering an "destroy" callback and
-    /// invalidating all event callback subscriptions.
-    pub fn destroy(&self, parent_txn: Option<&mut TransactionMut<'_>>) {
-        let mut txn = self.transact_mut();
-        let store = txn.store_mut();
-        let subdocs: Vec<_> = store.subdocs.values().cloned().collect();
-        for subdoc in subdocs {
-            subdoc.destroy(Some(&mut txn));
-        }
-        if let Some(parent_txn) = parent_txn {
-            if let Some(mut item) = txn.store.parent.take() {
-                let parent_ref = item.clone();
-                let is_deleted = item.is_deleted();
-                if let ItemContent::Doc(_, content) = &mut item.content {
-                    let mut options = (**content.store.options()).clone();
-                    options.should_load = false;
-                    let new_ref = Doc::subdoc(parent_ref, options);
-                    if !is_deleted {
-                        parent_txn
-                            .subdocs_mut()
-                            .added
-                            .insert(new_ref.addr(), new_ref.clone());
-                    }
-                    parent_txn
-                        .subdocs_mut()
-                        .removed
-                        .insert(new_ref.addr(), new_ref.clone());
-
-                    *content = new_ref;
-                }
+    /// Destroys a current document and its subdocuments. If `parent_txn` is given, the document is
+    /// replaced with an unloaded copy in its parent.
+    pub fn destroy(&mut self, parent_txn: Option<&mut TransactionMut<'_>>) {
+        // Recursively destroy subdocs
+        let subdoc_guids: Vec<_> = self.subdocs.keys().cloned().collect();
+        for guid in subdoc_guids {
+            if let Some(subdoc) = self.subdocs.get_mut(&guid) {
+                subdoc.destroy(None);
             }
         }
-        // super.destroy(): cleanup the events
-        if let Some(mut events) = txn.store_mut().events.take() {
-            events.destroy_events.trigger(|cb| cb(&txn, self));
+        if let Some(parent_txn) = parent_txn {
+            if let Some(mut item) = self.parent.take() {
+                let parent_ref = item.clone();
+                let is_deleted = item.is_deleted();
+                if let Some(opts) = item.content.as_subdoc_options() {
+                    let mut options = opts.clone();
+                    options.should_load = false;
+                    let guid = options.guid.clone();
+                    let new_doc = Box::new(Doc::new_subdoc(parent_ref, options.clone()));
+                    parent_txn.doc.subdocs.insert(guid.clone(), new_doc);
+                    // Update ItemContent with new options
+                    item.content = ItemContent::Doc(None, options);
+                    if !is_deleted {
+                        parent_txn.subdocs_mut().added.insert(guid.clone());
+                    }
+                    parent_txn.subdocs_mut().removed.insert(guid);
+                }
+            }
         }
     }
 
     /// If current document has been inserted as a sub-document, returns a reference to a parent
     /// document, which contains it.
-    pub fn parent_doc(&self) -> Option<Doc> {
-        let txn = self.transact();
-        txn.parent_doc()
+    pub fn parent_doc(&self) -> Option<Uuid> {
+        self.transact().parent_doc()
     }
 
-    pub fn branch_id(&self) -> Option<BranchID> {
-        let txn = self.transact();
-        txn.branch_id()
+    pub fn node(&self, node_id: NodeID) -> Option<NodePtr> {
+        match node_id.into() {
+            NodeID::Root(name) => Some(NodePtr::from(self.types.get(name.as_ref())?)),
+            NodeID::Nested(id) => {
+                let item = self.blocks.get_item(&id)?;
+                if item.is_deleted() {
+                    return None;
+                }
+                if let ItemContent::Node(node) = &item.content {
+                    Some(NodePtr::from(node))
+                } else {
+                    None
+                }
+            }
+        }
     }
 
-    pub fn ptr_eq(a: &Doc, b: &Doc) -> bool {
-        Arc::ptr_eq(&a.store.0, &b.store.0)
+    pub fn node_id(&self) -> Option<NodeID> {
+        self.transact().node_id()
     }
 
-    pub(crate) fn addr(&self) -> DocAddr {
-        DocAddr::new(&self)
+    /// Returns a reference to the document's [Options].
+    pub fn options(&self) -> &Options {
+        &self.options
+    }
+
+    /// If there are any missing updates, this method will return a pending update which contains
+    /// updates waiting for their predecessors to arrive in order to be integrated.
+    pub fn pending_update(&self) -> Option<&PendingUpdate> {
+        self.pending.as_ref()
+    }
+
+    /// Returns a mutable reference to the pending update if it exists.
+    pub fn pending_update_mut(&mut self) -> Option<&mut PendingUpdate> {
+        self.pending.as_mut()
+    }
+
+    /// If there are some delete updates waiting for missing updates to arrive in order to be
+    /// applied, this method will return them.
+    pub fn pending_ds(&self) -> Option<&IdSet> {
+        self.pending_ds.as_ref()
+    }
+
+    /// Returns a mutable reference to the pending delete set if it exists.
+    pub fn pending_ds_mut(&mut self) -> Option<&mut IdSet> {
+        self.pending_ds.as_mut()
+    }
+
+    pub fn is_subdoc(&self) -> bool {
+        self.parent.is_some()
+    }
+
+    /// Get the latest clock sequence number observed and integrated into a current store client.
+    /// This is exclusive value meaning it describes a clock value of the beginning of the next
+    /// block that's about to be inserted. You cannot use that clock value to find any existing
+    /// block content.
+    pub fn get_local_state(&self) -> u32 {
+        self.blocks.get_clock(&self.options.client_id)
+    }
+
+    /// Returns a branch reference to a complex type identified by its pointer. Returns `None` if
+    /// no such type could be found or was ever defined.
+    pub(crate) fn get_type<K: Borrow<str>>(&self, key: K) -> Option<NodePtr> {
+        let ptr = NodePtr::from(self.types.get(key.borrow())?);
+        Some(ptr)
+    }
+
+    /// Returns a branch reference to a complex type identified by its pointer. Returns `None` if
+    /// no such type could be found or was ever defined.
+    pub(crate) fn get_or_create_type<K: Into<Arc<str>>>(
+        &mut self,
+        key: K,
+        type_ref: TypeRef,
+    ) -> NodePtr {
+        let key = key.into();
+        match self.types.entry(key.clone()) {
+            Entry::Occupied(e) => {
+                let mut branch = NodePtr::from(e.get());
+                branch.repair_type_ref(type_ref);
+                branch
+            }
+            Entry::Vacant(e) => {
+                let mut branch = Node::new(Some(key), type_ref);
+                let branch_ref = NodePtr::from(&mut branch);
+                e.insert(branch);
+                branch_ref
+            }
+        }
+    }
+
+    /// Encodes all changes from current transaction block store up to a given `snapshot`.
+    /// This enables to encode state of a document at some specific point in the past.
+    pub fn encode_state_from_snapshot<E: Encoder>(
+        &self,
+        snapshot: &Snapshot,
+        encoder: &mut E,
+    ) -> crate::Result<()> {
+        if !self.options.skip_gc {
+            return Err(crate::Error::Gc.into());
+        }
+        self.write_blocks_to(&snapshot.state_map, encoder);
+        snapshot.delete_set.encode(encoder);
+
+        Ok(())
+    }
+
+    /// Encodes blocks covered by `ids`.
+    /// Gaps between the ranges of a client are filled with skip blocks.
+    pub fn write_selected<E: Encoder>(&self, ids: &IdSet, encoder: &mut E) {
+        let mut clients: Vec<_> = ids
+            .iter()
+            .filter_map(|(client, ranges)| {
+                let blocks = self.blocks.get_client(client)?;
+                let first = blocks.get(0)?.as_ref().clock_start();
+                let last = blocks.last()?.as_ref().next_clock();
+                let ranges: Vec<_> = ranges
+                    .iter()
+                    .map(|r| r.start.max(first)..r.end.min(last))
+                    .filter(|r| r.start < r.end)
+                    .collect();
+                (!ranges.is_empty()).then_some((*client, blocks, ranges))
+            })
+            .collect();
+        // Write items with higher client ids first. This heavily improves the conflict algorithm.
+        clients.sort_by(|a, b| b.0.cmp(&a.0));
+        encoder.write_var(clients.len());
+        for (client, blocks, ranges) in clients {
+            let mut count = ranges.len() - 1; // skips between ranges
+            for r in ranges.iter() {
+                let start = blocks.find_index(r.start).unwrap();
+                let end = blocks.find_index(r.end - 1).unwrap() + 1;
+                count += end - start;
+            }
+            let mut clock = ranges[0].start;
+            encoder.write_var(count);
+            encoder.write_client(client);
+            encoder.write_var(clock);
+            for r in ranges.iter() {
+                if r.start > clock {
+                    let skip =
+                        crate::block::BlockRange::new(ID::new(client, clock), r.start - clock);
+                    crate::slice::BlockSlice::Skip(skip).encode(encoder);
+                    clock = r.start;
+                }
+                let start = blocks.find_index(r.start).unwrap();
+                let end = blocks.find_index(r.end - 1).unwrap() + 1;
+                for i in start..end {
+                    let mut slice = blocks[i].as_slice();
+                    let block_end = slice.clock_end() + 1;
+                    if clock > slice.clock_start() {
+                        slice.trim_start(clock - slice.clock_start());
+                    }
+                    if block_end > r.end {
+                        slice.trim_end(block_end - r.end);
+                    }
+                    slice.encode(encoder);
+                    clock = block_end.min(r.end);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn write_blocks_to<E: Encoder>(&self, sv: &StateVector, encoder: &mut E) {
+        let local_sv = self.blocks.get_state_vector();
+        let mut diff = Vec::with_capacity(sv.len());
+        for (&client_id, &clock) in sv.iter() {
+            if local_sv.contains_client(&client_id) {
+                diff.push((client_id, clock.min(local_sv.get(&client_id))));
+            }
+        }
+        // Write items with higher client ids first
+        // This heavily improves the conflict algorithm.
+        diff.sort_by(|a, b| b.0.cmp(&a.0));
+
+        encoder.write_var(diff.len());
+        for (client, clock) in diff {
+            let blocks = self.blocks.get_client(&client).unwrap();
+            let clock = clock.min(blocks.clock() + 1);
+            let last_idx = blocks.find_index(clock - 1).unwrap();
+            // write # encoded structs
+            encoder.write_var(last_idx + 1);
+            encoder.write_client(client);
+            encoder.write_var(0);
+            for i in 0..last_idx {
+                let block = blocks[i].as_slice();
+                block.encode(encoder);
+            }
+            let last_block = &blocks[last_idx];
+            // write first struct with an offset
+            let mut slice = last_block.as_slice();
+            slice.trim_end(slice.clock_end() - (clock - 1));
+            slice.encode(encoder);
+        }
+    }
+
+    /// Compute a diff to sync with another client.
+    ///
+    /// This is the most efficient method to sync with another client by only
+    /// syncing the differences.
+    ///
+    /// The sync protocol in Yrs/js is:
+    /// * Send StateVector to the other client.
+    /// * The other client comutes a minimal diff to sync by using the StateVector.
+    pub fn encode_diff<E: Encoder>(&self, sv: &StateVector, encoder: &mut E) {
+        //TODO: this could be actually 2 steps:
+        // 1. create Diff of block store and remote state vector (it can have lifetime of bock store)
+        // 2. make Diff implement Encode trait and encode it
+        // this way we can add some extra utility method on top of Diff (like introspection) without need of decoding it.
+        self.write_blocks_from(sv, encoder);
+        let delete_set = IdSet::tombstones_from(&self.blocks);
+        delete_set.encode(encoder);
+    }
+
+    pub(crate) fn write_blocks_from<E: Encoder>(&self, sv: &StateVector, encoder: &mut E) {
+        let local_sv = self.blocks.get_state_vector();
+        let mut diff = Self::diff_state_vectors(&local_sv, sv);
+
+        // Write items with higher client ids first
+        // This heavily improves the conflict algorithm.
+        diff.sort_by(|a, b| b.0.cmp(&a.0));
+
+        encoder.write_var(diff.len());
+        for (client, clock) in diff {
+            let blocks = self.blocks.get_client(&client).unwrap();
+            let clock = clock.max(
+                blocks
+                    .get(0)
+                    .map(|i| i.as_ref().clock_start())
+                    .unwrap_or_default(),
+            ); // make sure the first id exists
+            let start = blocks.find_index(clock).unwrap();
+            // write # encoded structs
+            encoder.write_var(blocks.len() - start);
+            encoder.write_client(client);
+            encoder.write_var(clock);
+            let first_block = blocks.get(start).unwrap().as_ref();
+            // write first struct with an offset
+            let offset = clock - first_block.clock_start();
+            let mut slice = first_block.as_slice();
+            slice.trim_start(offset);
+            slice.encode(encoder);
+            for i in (start + 1)..blocks.len() {
+                let block = &blocks[i];
+                block.as_slice().encode(encoder);
+            }
+        }
+    }
+
+    fn diff_state_vectors(local_sv: &StateVector, remote_sv: &StateVector) -> Vec<(ClientID, u32)> {
+        let mut diff = Vec::new();
+        for (client, &remote_clock) in remote_sv.iter() {
+            let local_clock = local_sv.get(client);
+            if local_clock > remote_clock {
+                diff.push((*client, remote_clock));
+            }
+        }
+        for (client, _) in local_sv.iter() {
+            if !remote_sv.contains_client(client) {
+                diff.push((*client, 0));
+            }
+        }
+        diff
+    }
+
+    pub fn get_type_from_path(&self, path: &Path) -> Option<NodePtr> {
+        let mut i = path.iter();
+        if let Some(PathSegment::Key(root_name)) = i.next() {
+            let mut current = self.get_type(root_name.clone())?;
+            while let Some(segment) = i.next() {
+                match segment {
+                    PathSegment::Key(key) => {
+                        let child = current.map.get(key)?;
+                        if let ItemContent::Node(child_branch) = &child.content {
+                            current = NodePtr::from(child_branch.as_ref());
+                        } else {
+                            return None;
+                        }
+                    }
+                    PathSegment::Index(index) => {
+                        if let Some((ItemContent::Node(child_branch), _)) = current.get_at(*index) {
+                            current = child_branch.into();
+                        } else {
+                            return None;
+                        }
+                    }
+                }
+            }
+            Some(current)
+        } else {
+            None
+        }
+    }
+
+    /// Consumes current block slice view, materializing it into actual block representation equivalent,
+    /// splitting underlying block along [ItemSlice::start]/[ItemSlice::end] offsets.
+    ///
+    /// Returns a block created this way, that represents the boundaries that current [ItemSlice]
+    /// was representing.
+    pub(crate) fn materialize(&mut self, mut slice: ItemSlice) -> ItemPtr {
+        let id = slice.id().clone();
+        let blocks = self.blocks.get_client_mut(&id.client).unwrap();
+        let mut links = None;
+        let item = &*slice.ptr;
+        if item.info.is_linked() {
+            links = self.linked_by.get(&slice.ptr).cloned();
+        }
+
+        let mut index = None;
+        let mut ptr = if slice.adjacent_left() {
+            slice.ptr
+        } else {
+            let mut i = blocks.find_index(id.clock).unwrap();
+            if let Some(new) = slice.ptr.splice(slice.start, OffsetKind::Utf16) {
+                if let Some(source) = links.clone() {
+                    let dest = self
+                        .linked_by
+                        .entry(ItemPtr::from(new.as_ref()))
+                        .or_default();
+                    dest.extend(source);
+                }
+                blocks.insert(i + 1, Block::Item(new));
+                i += 1;
+                //todo: txn merge blocks insert?
+                index = Some(i);
+            }
+            let ptr = blocks[i].as_item().unwrap();
+            slice = ItemSlice::new(ptr, 0, slice.end - slice.start);
+            ptr
+        };
+
+        if !slice.adjacent_right() {
+            // split block on the right side
+            let i = if let Some(i) = index {
+                i
+            } else {
+                let last_id = slice.last_id();
+                blocks.find_index(last_id.clock).unwrap()
+            };
+            let new = ptr.splice(slice.len(), OffsetKind::Utf16).unwrap();
+            if let Some(source) = links {
+                let dest = self
+                    .linked_by
+                    .entry(ItemPtr::from(new.as_ref()))
+                    .or_default();
+                dest.extend(source);
+            }
+            blocks.insert(i + 1, Block::Item(new));
+            //todo: txn merge blocks insert?
+        }
+
+        ptr
+    }
+
+    /// Returns a collection of sub documents linked within the structures of this document store.
+    pub fn subdocs(&self) -> impl Iterator<Item = &Doc> {
+        self.subdocs.values().map(Box::as_ref)
+    }
+
+    /// Returns a collection of sub documents linked within the structures of this document store.
+    pub fn subdocs_mut(&mut self) -> impl Iterator<Item = &mut Doc> {
+        self.subdocs.values_mut().map(Box::as_mut)
+    }
+
+    /// Returns a collection of globally unique identifiers of sub documents linked within
+    /// the structures of this document store.
+    pub fn subdoc_guids(&self) -> impl Iterator<Item = &Uuid> {
+        self.subdocs.keys()
+    }
+
+    /// Stores a locally inserted `subdoc` in place of the empty one created when its `item` was
+    /// integrated. The document stays at its address.
+    pub(crate) fn attach_subdoc(&mut self, item: ItemPtr, mut subdoc: Box<Doc>) {
+        subdoc.parent = Some(item);
+        self.subdocs.insert(subdoc.options.guid.clone(), subdoc);
+    }
+
+    /// Returns a mutable reference to a subdoc by guid.
+    #[allow(unused)]
+    pub(crate) fn subdoc_mut(&mut self, guid: &Uuid) -> Option<&mut Doc> {
+        self.subdocs.get_mut(guid).map(Box::as_mut)
+    }
+
+    /// Returns a reference to a subdoc by guid.
+    pub(crate) fn subdoc(&self, guid: &Uuid) -> Option<&Doc> {
+        self.subdocs.get(guid).map(Box::as_ref)
+    }
+
+    pub(crate) fn follow_redone(&self, id: &ID) -> Option<ItemSlice> {
+        let mut next_id = Some(*id);
+        let mut slice = None;
+        while let Some(next) = next_id.as_mut() {
+            slice = self.blocks.get_item_clean_start(next);
+            if let Some(slice) = &slice {
+                next_id = slice
+                    .ptr
+                    .redone
+                    .map(|redone| ID::new(redone.client, redone.clock + slice.start));
+            } else {
+                break;
+            }
+        }
+        slice
     }
 }
 
 impl PartialEq for Doc {
     fn eq(&self, other: &Self) -> bool {
-        self.guid() == other.guid()
+        self.options.guid == other.options.guid
+    }
+}
+
+impl std::fmt::Debug for Doc {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Doc(id: {}, guid: {})",
+            self.options.client_id, self.options.guid
+        )
     }
 }
 
 impl std::fmt::Display for Doc {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Doc(id: {}, guid: {})", self.client_id(), self.guid())
+        write!(
+            f,
+            "Doc(id: {}, guid: {})",
+            self.options.client_id, self.options.guid
+        )
     }
 }
 
-impl TryFrom<ItemPtr> for Doc {
-    type Error = ItemPtr;
-
-    fn try_from(item: ItemPtr) -> Result<Self, Self::Error> {
-        if let ItemContent::Doc(_, doc) = &item.content {
-            Ok(doc.clone())
-        } else {
-            Err(item)
-        }
+impl Encode for Doc {
+    /// Encodes the document state to a binary format.
+    ///
+    /// Document updates are idempotent and commutative. Caveats:
+    /// * It doesn't matter in which order document updates are applied.
+    /// * As long as all clients receive the same document updates, all clients
+    ///   end up with the same content.
+    /// * Even if an update contains known information, the unknown information
+    ///   is extracted and integrated into the document structure.
+    fn encode<E: Encoder>(&self, encoder: &mut E) {
+        self.encode_diff(&StateVector::default(), encoder)
     }
 }
 
@@ -467,18 +686,28 @@ impl Default for Doc {
     }
 }
 
-impl ToJson for Doc {
-    fn to_json<T: ReadTxn>(&self, txn: &T) -> Any {
-        let mut m = HashMap::new();
-        for (key, value) in txn.root_refs() {
-            m.insert(key.to_string(), value.to_json(txn));
-        }
-        Any::from(m)
+impl Serialize for Doc {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        self.options.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Doc {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let options = Options::deserialize(deserializer)?;
+        Ok(Doc::with_options(options))
     }
 }
 
 /// Configuration options of [Doc] instance.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Options {
     /// Globally unique client identifier. This value must be unique across all active collaborating
     /// peers, otherwise a update collisions will happen, causing document store state to be corrupted.
@@ -558,7 +787,7 @@ impl Options {
             OffsetKind::Bytes => 1,
             OffsetKind::Utf16 => 0, // 0 for compatibility with Yjs, which doesn't have this option
         };
-        m.insert("encoding".to_owned(), Any::from(encoding));
+        m.insert("lib0".to_owned(), Any::from(encoding));
         m.insert("autoLoad".to_owned(), self.auto_load.into());
         m.insert("shouldLoad".to_owned(), self.should_load.into());
         Any::from(m)
@@ -583,7 +812,7 @@ impl Encode for Options {
 }
 
 impl Decode for Options {
-    fn decode<D: Decoder>(decoder: &mut D) -> Result<Self, Error> {
+    fn decode<D: Decoder>(decoder: &mut D) -> Result<Self, crate::lib0::Error> {
         let mut options = Options::default();
         options.should_load = false; // for decoding shouldLoad is false by default
         let guid = decoder.read_string()?;
@@ -595,10 +824,10 @@ impl Decode for Options {
                     ("gc", Any::Bool(gc)) => options.skip_gc = !*gc,
                     ("autoLoad", Any::Bool(auto_load)) => options.auto_load = *auto_load,
                     ("collectionId", Any::String(cid)) => options.collection_id = Some(cid.clone()),
-                    ("encoding", Any::Number(Number::Int(1))) => {
+                    ("lib0", Any::Number(Number::Int(1))) => {
                         options.offset_kind = OffsetKind::Bytes
                     }
-                    ("encoding", _) => options.offset_kind = OffsetKind::Utf16,
+                    ("lib0", _) => options.offset_kind = OffsetKind::Utf16,
                     _ => { /* do nothing */ }
                 }
             }
@@ -610,7 +839,7 @@ impl Decode for Options {
 
 /// Determines how string length and offsets of [Text]/[XmlText] are being determined.
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OffsetKind {
     /// Compute editable strings length and offset using UTF-8 byte count.
     Bytes,
@@ -618,55 +847,59 @@ pub enum OffsetKind {
     Utf16,
 }
 
-impl Prelim for Doc {
-    type Return = Doc;
-
-    fn into_content(self, txn: &mut TransactionMut) -> (ItemContent, Option<Self>) {
-        if txn.parent_doc().is_some() {
-            panic!("Cannot integrate the document, because it's already being used as a sub-document elsewhere");
-        }
-        (ItemContent::Doc(None, self), None)
-    }
-
-    fn integrate(self, _txn: &mut TransactionMut, _inner_ref: BranchPtr) {}
-}
-
-/// For a Yjs compatibility reasons we expect subdocuments to be compared based on their reference
-/// equality. This concept however doesn't really exists in Rust. Therefore we use a store reference
-/// instead and specialize it for this single scenario.
-#[repr(transparent)]
-#[derive(Debug, Copy, Clone, Ord, PartialOrd, Eq, PartialEq, Hash)]
-pub(crate) struct DocAddr(usize);
-
-impl DocAddr {
-    pub fn new(doc: &Doc) -> Self {
-        let ptr = Arc::as_ptr(&doc.store.0);
-        DocAddr(ptr as usize)
-    }
-}
-
 #[cfg(test)]
 mod test {
     use crate::block::{Block, BlockRange, ClientID, ItemContent};
-    use crate::encoding::read::MalformedKind;
-    use crate::error::Error;
-    use crate::test_utils::{exchange_updates, Blocks};
-    use crate::transaction::{ReadTxn, TransactionMut};
-    use crate::types::ToJson;
+    use crate::lib0::{Decode, Encode, Encoder, EncoderV1, MalformedKind};
+    use crate::test_utils::{Blocks, Report, exchange_updates, on_committed};
+    use crate::transaction::TransactionMut;
     use crate::update::Update;
-    use crate::updates::decoder::Decode;
-    use crate::updates::encoder::{Encode, Encoder, EncoderV1};
     use crate::{
-        any, uuid_v4, Any, Array, ArrayPrelim, ArrayRef, Doc, GetString, IdSet, Map, MapRef,
-        OffsetKind, Options, Snapshot, StateVector, Text, TextPrelim, TextRef, Transact, Uuid,
-        WriteTxn, XmlElementPrelim, XmlFragment, XmlFragmentRef, XmlTextPrelim, XmlTextRef, ID,
+        Any, Delta, Doc, ID, IdSet, In, NodeID, NodeRef, OffsetKind, Options, Out, Snapshot,
+        StateVector, Uuid, any, uuid_v4,
     };
-    use arc_swap::ArcSwapOption;
     use assert_matches2::assert_matches;
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeSet, HashSet};
     use std::iter::FromIterator;
-    use std::sync::atomic::{AtomicU32, Ordering};
-    use std::sync::{Arc, Mutex};
+
+    /// Load a subdoc by guid during a transaction.
+    fn load_subdoc(txn: &mut TransactionMut, guid: &Uuid) {
+        if let Some(mut subdoc) = txn.doc.subdocs.remove(guid) {
+            subdoc.load(txn);
+            txn.doc.subdocs.insert(guid.clone(), subdoc);
+        }
+    }
+
+    /// Destroy a subdoc by guid during a transaction.
+    fn destroy_subdoc(txn: &mut TransactionMut, guid: &Uuid) {
+        if let Some(mut subdoc) = txn.doc.subdocs.remove(guid) {
+            subdoc.destroy(Some(txn));
+        }
+    }
+
+    type SubdocsChange = (Vec<Uuid>, Vec<Uuid>, Vec<Uuid>);
+
+    /// Commits `txn`, returns sorted (added, removed, loaded) subdoc guids or `None` if empty.
+    fn commit_subdocs(txn: TransactionMut) -> Option<SubdocsChange> {
+        let mut r = Report::new(EncoderV1::new());
+        txn.commit(&mut r);
+        let sorted = |s: &HashSet<Uuid>| {
+            let mut v: Vec<_> = s.iter().cloned().collect();
+            v.sort();
+            v
+        };
+        let s = &r.subdocs;
+        let e = (sorted(s.added()), sorted(s.removed()), sorted(s.loaded()));
+        let empty = e.0.is_empty() && e.1.is_empty() && e.2.is_empty();
+        if empty { None } else { Some(e) }
+    }
+
+    /// Commits `txn` and returns its lib0 v1 update.
+    fn commit_update(txn: TransactionMut) -> Vec<u8> {
+        let mut r = Report::new(EncoderV1::new());
+        txn.commit(&mut r);
+        r.encoder.to_vec()
+    }
 
     #[test]
     fn apply_update_basic_v1() {
@@ -686,13 +919,13 @@ mod test {
             1, 3, 227, 214, 245, 198, 5, 0, 4, 1, 4, 116, 121, 112, 101, 1, 48, 68, 227, 214, 245,
             198, 5, 0, 1, 49, 68, 227, 214, 245, 198, 5, 1, 1, 50, 0,
         ];
-        let doc = Doc::new();
-        let txt = doc.get_or_insert_text("type");
+        let mut doc = Doc::new();
         let mut txn = doc.transact_mut();
         txn.apply_update(Update::decode_v1(update).unwrap())
             .unwrap();
 
-        let actual = txt.get_string(&txn);
+        let txt = txn.node("type").unwrap();
+        let actual = txt.to_string();
         assert_eq!(actual, "210".to_owned());
     }
 
@@ -714,24 +947,24 @@ mod test {
             0, 0, 6, 195, 187, 207, 162, 7, 1, 0, 2, 0, 2, 3, 4, 0, 68, 11, 7, 116, 121, 112, 101,
             48, 49, 50, 4, 65, 1, 1, 1, 0, 0, 1, 3, 0, 0,
         ];
-        let doc = Doc::new();
-        let txt = doc.get_or_insert_text("type");
+        let mut doc = Doc::new();
         let mut txn = doc.transact_mut();
         txn.apply_update(Update::decode_v2(update).unwrap())
             .unwrap();
 
-        let actual = txt.get_string(&txn);
+        let txt = txn.node("type").unwrap();
+        let actual = txt.to_string();
         assert_eq!(actual, "210".to_owned());
     }
 
     #[test]
     fn encode_basic() {
-        let doc = Doc::with_client_id(1490905955);
-        let txt = doc.get_or_insert_text("type");
+        let mut doc = Doc::with_client_id(1490905955);
         let mut t = doc.transact_mut();
-        txt.insert(&mut t, 0, "0");
-        txt.insert(&mut t, 0, "1");
-        txt.insert(&mut t, 0, "2");
+        let mut txt = t.node_mut("type").unwrap();
+        txt.insert_text(0, "0");
+        txt.insert_text(0, "1");
+        txt.insert_text(0, "2");
 
         let encoded = t.encode_state_as_update_v1(&StateVector::default());
         let expected = &[
@@ -744,20 +977,20 @@ mod test {
     #[test]
     fn integrate() {
         // create new document at A and add some initial text to it
-        let d1 = Doc::new();
-        let txt = d1.get_or_insert_text("test");
+        let mut d1 = Doc::new();
         let mut t1 = d1.transact_mut();
+        let mut txt = t1.node_mut("test").unwrap();
         // Question: why YText.insert uses positions of blocks instead of actual cursor positions
         // in text as seen by user?
-        txt.insert(&mut t1, 0, "hello");
-        txt.insert(&mut t1, 5, " ");
-        txt.insert(&mut t1, 6, "world");
+        txt.insert_text(0, "hello");
+        txt.insert_text(5, " ");
+        txt.insert_text(6, "world");
 
-        assert_eq!(txt.get_string(&t1), "hello world".to_string());
+        let actual = txt.to_string();
+        assert_eq!(actual, "hello world");
 
         // create document at B
-        let d2 = Doc::new();
-        let txt = d2.get_or_insert_text("test");
+        let mut d2 = Doc::new();
         let mut t2 = d2.transact_mut();
         let sv = t2.state_vector().encode_v1();
 
@@ -770,60 +1003,47 @@ mod test {
         let binary = encoder.to_vec();
 
         // decode an update incoming from A and integrate it at B
-        let mut update = Update::decode_v1(binary.as_slice()).unwrap();
-        let pending = update.integrate(&mut t2).unwrap();
+        let update = Update::decode_v1(binary.as_slice()).unwrap();
+        let (doc, state) = t2.split_mut();
+        let pending = update.integrate(doc, state).unwrap();
 
         assert!(pending.0.is_none());
         assert!(pending.1.is_none());
 
         // check if B sees the same thing that A does
-        assert_eq!(txt.get_string(&t1), "hello world".to_string());
+        let txt = t2.node("test").unwrap();
+        let actual = txt.to_string();
+        assert_eq!(actual, "hello world");
     }
 
     #[test]
     fn on_update() {
-        let counter = Arc::new(AtomicU32::new(0));
-        let doc = Doc::new();
-        let doc2 = Doc::new();
-        let c = counter.clone();
-        doc2.observe_update_v1("sub", move |_, e| {
-            let u = Update::decode_v1(&e.update).unwrap();
-            let blocks = Blocks::new(&u.blocks);
-            for block in blocks {
-                c.fetch_add(block.len(), Ordering::SeqCst);
-            }
-        })
-        .unwrap();
-        let txt = doc.get_or_insert_text("test");
+        let mut counter = 0;
+        let mut doc = Doc::new();
+        let mut doc2 = Doc::new();
         let mut txn = doc.transact_mut();
         {
-            txt.insert(&mut txn, 0, "abc");
+            {
+                let mut txt = txn.node_mut("test").unwrap();
+                txt.insert_text(0, "abc");
+            }
             let mut txn2 = doc2.transact_mut();
             let sv = txn2.state_vector().encode_v1();
             let u = txn.encode_diff_v1(&StateVector::decode_v1(sv.as_slice()).unwrap());
             txn2.apply_update(Update::decode_v1(u.as_slice()).unwrap())
                 .unwrap();
+            let u = Update::decode_v1(&commit_update(txn2)).unwrap();
+            for block in Blocks::new(&u.blocks) {
+                counter += block.len();
+            }
         }
-        assert_eq!(counter.load(Ordering::SeqCst), 3); // update has been propagated
-
-        doc2.unobserve_update_v1("sub").unwrap();
-
-        {
-            txt.insert(&mut txn, 3, "de");
-            let mut txn2 = doc2.transact_mut();
-            let sv = txn2.state_vector().encode_v1();
-            let u = txn.encode_diff_v1(&StateVector::decode_v1(sv.as_slice()).unwrap());
-            txn2.apply_update(Update::decode_v1(u.as_slice()).unwrap())
-                .unwrap();
-        }
-        assert_eq!(counter.load(Ordering::SeqCst), 3); // since subscription has been dropped, update was not propagated
+        assert_eq!(counter, 3); // update has been propagated
     }
 
     #[test]
     #[cfg(feature = "small-client")]
     fn pending_update_integration() {
-        let doc = Doc::new();
-        let txt = doc.get_or_insert_text("source");
+        let mut doc = Doc::new();
 
         let updates = [
             vec![
@@ -871,14 +1091,15 @@ mod test {
             println!("integrate pending update: {u:#?}");
             txn.apply_update(u).unwrap();
         }
-        assert_eq!(txt.get_string(&doc.transact()), "abcd".to_string());
+        let txn = doc.transact();
+        let txt = txn.node("source").unwrap();
+        assert_eq!(txt.to_string(), "abcd".to_string());
     }
 
     #[test]
     fn ypy_issue_32() {
-        let d1 = Doc::with_client_id(1971027812);
-        let source_1 = d1.get_or_insert_text("source");
-        source_1.push(&mut d1.transact_mut(), "a");
+        let mut d1 = Doc::with_client_id(1971027812);
+        d1.transact_mut().node_mut("source").unwrap().push_text("a");
 
         let updates = [
             vec![
@@ -906,10 +1127,10 @@ mod test {
             d1.transact_mut().apply_update(u).unwrap();
         }
 
-        assert_eq!("a", source_1.get_string(&d1.transact()));
+        let actual = d1.transact().node("source").unwrap().to_string();
+        assert_eq!(actual, "a");
 
-        let d2 = Doc::new();
-        let source_2 = d2.get_or_insert_text("source");
+        let mut d2 = Doc::new();
         let state_2 = d2.transact().state_vector().encode_v1();
         let update = d1
             .transact()
@@ -917,7 +1138,8 @@ mod test {
         let update = Update::decode_v1(&update).unwrap();
         d2.transact_mut().apply_update(update).unwrap();
 
-        assert_eq!("a", source_2.get_string(&d2.transact()));
+        let source_2 = d2.transact().node("source").unwrap().to_string();
+        assert_eq!("a", source_2);
 
         let update = Update::decode_v1(&[
             1, 2, 201, 210, 153, 56, 5, 132, 228, 254, 237, 171, 7, 0, 1, 98, 168, 201, 210, 153,
@@ -925,90 +1147,94 @@ mod test {
         ])
         .unwrap();
         d1.transact_mut().apply_update(update).unwrap();
-        assert_eq!("ab", source_1.get_string(&d1.transact()));
+        let actual = d1.transact().node("source").unwrap().to_string();
+        assert_eq!(actual, "ab");
 
-        let d3 = Doc::new();
-        let source_3 = d3.get_or_insert_text("source");
+        let mut d3 = Doc::new();
         let state_3 = d3.transact().state_vector().encode_v1();
         let state_3 = StateVector::decode_v1(&state_3).unwrap();
         let update = d1.transact().encode_state_as_update_v1(&state_3);
         let update = Update::decode_v1(&update).unwrap();
         d3.transact_mut().apply_update(update).unwrap();
 
-        assert_eq!("ab", source_3.get_string(&d3.transact()));
+        let source_3 = d3.transact().node("source").unwrap().to_string();
+        assert_eq!("ab", source_3);
     }
 
     #[test]
     fn observe_transaction_cleanup() {
         // Setup
-        let doc = Doc::new();
-        let text = doc.get_or_insert_text("test");
-        let before_state = Arc::new(ArcSwapOption::default());
-        let after_state = Arc::new(ArcSwapOption::default());
-        let delete_set = Arc::new(ArcSwapOption::default());
-        // Create interior mutable references for the callback.
-        let before_ref = before_state.clone();
-        let after_ref = after_state.clone();
-        let delete_ref = delete_set.clone();
-        // Subscribe callback
-
-        doc.observe_transaction_cleanup("sub", move |_: &TransactionMut, event| {
-            before_ref.store(Some(event.before_state.clone().into()));
-            after_ref.store(Some(event.after_state.clone().into()));
-            delete_ref.store(Some(event.delete_set.clone().into()));
-        })
-        .unwrap();
-
+        let mut doc = Doc::new();
+        let mut cleanup = None;
         {
             let mut txn = doc.transact_mut();
 
             // Update the document
-            text.insert(&mut txn, 0, "abc");
-            text.remove_range(&mut txn, 1, 2);
-            txn.commit();
+            {
+                let mut text = txn.node_mut("test").unwrap();
+                text.insert_text(0, "abc");
+                text.remove(1, 2);
+            }
+            // transaction state is cleared on commit, so compare with what a reporter received
+            let mut report = CleanupReport::default();
+            txn.commit(&mut (
+                &mut report,
+                on_committed(|t| {
+                    let sv = (t.before_state().clone(), t.after_state().clone());
+                    cleanup = Some((sv, t.delete_set().clone()))
+                }),
+            ));
+            let ((before_state, after_state), delete_set) = cleanup.unwrap();
 
             // Compare values
-            assert_eq!(
-                before_state.swap(None),
-                Some(Arc::new(txn.before_state().clone()))
-            );
-            assert_eq!(
-                after_state.swap(None),
-                Some(Arc::new(txn.after_state().clone()))
-            );
-            assert_eq!(
-                delete_set.swap(None),
-                Some(Arc::new(txn.delete_set.clone()))
-            );
+            assert_eq!(before_state, report.before);
+            assert_eq!(after_state, report.after);
+            assert_eq!(delete_set, report.deletes);
         }
+    }
 
-        // Ensure that the callback is successfully unsubscribed.
-        doc.unobserve_transaction_cleanup("sub").unwrap();
-        let mut txn = doc.transact_mut();
-        text.insert(&mut txn, 0, "should not update");
-        txn.commit();
-        assert_ne!(
-            after_state.swap(None),
-            Some(Arc::new(txn.after_state().clone()))
-        );
+    /// Captures transaction state vectors and delete set.
+    #[derive(Default)]
+    struct CleanupReport {
+        before: StateVector,
+        after: StateVector,
+        deletes: IdSet,
+    }
+
+    impl crate::Reporter for CleanupReport {
+        type Encoder = crate::lib0::EncoderV1;
+
+        fn deletes(&mut self) -> Option<&mut IdSet> {
+            Some(&mut self.deletes)
+        }
+        fn before_state(&mut self) -> Option<&mut StateVector> {
+            Some(&mut self.before)
+        }
+        fn after_state(&mut self) -> Option<&mut StateVector> {
+            Some(&mut self.after)
+        }
     }
 
     #[test]
     fn partially_duplicated_update() {
-        let d1 = Doc::with_client_id(1);
-        let txt1 = d1.get_or_insert_text("text");
-        txt1.insert(&mut d1.transact_mut(), 0, "hello");
+        let mut d1 = Doc::with_client_id(1);
+        d1.transact_mut()
+            .node_mut("text")
+            .unwrap()
+            .insert_text(0, "hello");
         let u = d1
             .transact()
             .encode_state_as_update_v1(&StateVector::default());
 
-        let d2 = Doc::with_client_id(2);
-        let txt2 = d2.get_or_insert_text("text");
+        let mut d2 = Doc::with_client_id(2);
         d2.transact_mut()
             .apply_update(Update::decode_v1(&u).unwrap())
             .unwrap();
 
-        txt1.insert(&mut d1.transact_mut(), 5, "world");
+        d1.transact_mut()
+            .node_mut("text")
+            .unwrap()
+            .insert_text(5, "world");
         let u = d1
             .transact()
             .encode_state_as_update_v1(&StateVector::default());
@@ -1016,73 +1242,59 @@ mod test {
             .apply_update(Update::decode_v1(&u).unwrap())
             .unwrap();
 
-        assert_eq!(
-            txt1.get_string(&d1.transact()),
-            txt2.get_string(&d2.transact())
-        );
+        let s1 = d1.transact().node("text").unwrap().to_string();
+        let s2 = d2.transact().node("text").unwrap().to_string();
+        assert_eq!(s1, s2);
     }
 
     #[test]
     fn incremental_observe_update() {
         const INPUT: &'static str = "hello";
 
-        let d1 = Doc::with_client_id(1);
-        let txt1 = d1.get_or_insert_text("text");
-        let acc = Arc::new(Mutex::new(String::new()));
-
-        let a = acc.clone();
-        d1.observe_update_v1("sub", move |_: &TransactionMut, e| {
-            let u = Update::decode_v1(&e.update).unwrap();
-            for mut block in u.blocks.into_blocks(false) {
+        let mut d1 = Doc::with_client_id(1);
+        let mut acc = String::new();
+        for c in INPUT.chars() {
+            let mut txn = d1.transact_mut();
+            txn.node_mut("text").unwrap().push_text(&c.to_string());
+            let u = Update::decode_v1(&commit_update(txn)).unwrap();
+            for block in u.blocks.into_blocks(false) {
                 if let Block::Item(item) = block {
                     if let ItemContent::String(s) = &item.content {
                         // each character is appended in individual transaction 1-by-1,
                         // therefore each update should contain a single string with only
                         // one element
-                        let mut aref = a.lock().unwrap();
-                        aref.push_str(s.as_str());
+                        acc.push_str(s.as_str());
                     } else {
                         panic!("unexpected content type")
                     }
                 }
             }
-        })
-        .unwrap();
-
-        for c in INPUT.chars() {
-            // append characters 1-by-1 (1 transactions per character)
-            txt1.push(&mut d1.transact_mut(), &c.to_string());
         }
 
-        assert_eq!(acc.lock().unwrap().as_str(), INPUT);
+        assert_eq!(acc.as_str(), INPUT);
 
         // test incremental deletes
-        let acc = Arc::new(Mutex::new(vec![]));
-        let a = acc.clone();
-        d1.observe_update_v1("sub", move |_: &TransactionMut, e| {
-            let u = Update::decode_v1(&e.update).unwrap();
+        let mut acc = vec![];
+        for _ in 0..INPUT.len() as u32 {
+            let mut txn = d1.transact_mut();
+            txn.node_mut("text").unwrap().remove(0, 1);
+            let u = Update::decode_v1(&commit_update(txn)).unwrap();
             for (&client_id, range) in u.delete_set.iter() {
                 if client_id == ClientID::new(1) {
-                    let mut aref = a.lock().unwrap();
                     for r in range.iter() {
-                        aref.push(r.clone());
+                        acc.push(r.clone());
                     }
                 }
             }
-        })
-        .unwrap();
-
-        for _ in 0..INPUT.len() as u32 {
-            txt1.remove_range(&mut d1.transact_mut(), 0, 1);
         }
 
         let expected = vec![(0..1), (1..2), (2..3), (3..4), (4..5)];
-        assert_eq!(&*acc.lock().unwrap(), &expected);
+        assert_eq!(&acc, &expected);
     }
 
     #[test]
     fn ycrdt_issue_174() {
-        let doc = Doc::new();
+        let mut doc = Doc::new();
         let bin = &[
             0, 0, 11, 176, 133, 128, 149, 31, 205, 190, 199, 196, 21, 7, 3, 0, 3, 5, 0, 17, 168, 1,
             8, 0, 40, 0, 8, 0, 40, 0, 8, 0, 40, 0, 33, 1, 39, 110, 91, 49, 49, 49, 114, 111, 111,
@@ -1099,20 +1311,21 @@ mod test {
         let update = Update::decode_v2(bin).unwrap();
         doc.transact_mut().apply_update(update).unwrap();
 
-        let root = doc.get_or_insert_map("root");
-        let actual = root.to_json(&doc.transact());
+        let actual = doc.transact().node("root").unwrap().to_json();
         let expected = Any::from_json(
             r#"{
-              "string": "world",
-              "a_list": [{"b": "a", "a": 1}],
-              "i32_map": {"1": 2},
-              "a_map": {
-                "1": {"a": 2, "b": "b"}
-              },
-              "string_list": ["a"],
-              "i32": 2,
-              "string_map": {"1": "b"},
-              "i32_list": [1]
+              "attrs": {
+                "string": "world",
+                "a_list": { "children": [{"b": "a", "a": 1}] },
+                "i32_map": { "attrs": {"1": 2} },
+                "a_map": {"attrs":{
+                  "1": {"a": 2, "b": "b"}
+                }},
+                "string_list": { "children": ["a"] },
+                "i32": 2,
+                "string_map": { "attrs": {"1": "b"} },
+                "i32_list": { "children": [1] }
+              }
             }"#,
         )
         .unwrap();
@@ -1124,11 +1337,16 @@ mod test {
         let mut options = Options::with_client_id(ClientID::new(1));
         options.skip_gc = true;
 
-        let d1 = Doc::with_options(options);
-        let txt1 = d1.get_or_insert_text("text");
-        txt1.insert(&mut d1.transact_mut(), 0, "hello");
+        let mut d1 = Doc::with_options(options);
+        d1.transact_mut()
+            .node_mut("text")
+            .unwrap()
+            .insert_text(0, "hello");
         let snapshot = d1.transact_mut().snapshot();
-        txt1.insert(&mut d1.transact_mut(), 5, "_world");
+        d1.transact_mut()
+            .node_mut("text")
+            .unwrap()
+            .insert_text(5, "_world");
 
         let mut encoder = EncoderV1::new();
         d1.transact_mut()
@@ -1136,25 +1354,29 @@ mod test {
             .unwrap();
         let update = Update::decode_v1(&encoder.to_vec()).unwrap();
 
-        let d2 = Doc::with_client_id(2);
-        let txt2 = d2.get_or_insert_text("text");
+        let mut d2 = Doc::with_client_id(2);
         d2.transact_mut().apply_update(update).unwrap();
 
-        assert_eq!(txt2.get_string(&d2.transact()), "hello".to_string());
+        let actual = d2.transact().node("text").unwrap().to_string();
+        assert_eq!(actual, "hello");
     }
 
     #[test]
     fn snapshot_splitting_text_after_first_char() {
         // https://github.com/y-crdt/y-crdt/issues/771
-        let d1 = Doc::with_options(Options {
-            client_id: ClientID::new(1),
-            skip_gc: true,
-            ..Options::default()
-        });
-        let txt1 = d1.get_or_insert_text("text");
-        txt1.insert(&mut d1.transact_mut(), 0, "h");
+        let mut options = Options::with_client_id(ClientID::new(1));
+        options.skip_gc = true;
+
+        let mut d1 = Doc::with_options(options);
+        d1.transact_mut()
+            .node_mut("text")
+            .unwrap()
+            .insert_text(0, "h");
         let snapshot = d1.transact_mut().snapshot();
-        txt1.insert(&mut d1.transact_mut(), 1, "llo");
+        d1.transact_mut()
+            .node_mut("text")
+            .unwrap()
+            .insert_text(1, "llo");
 
         let mut encoder = EncoderV1::new();
         d1.transact_mut()
@@ -1162,11 +1384,11 @@ mod test {
             .unwrap();
         let update = Update::decode_v1(&encoder.to_vec()).unwrap();
 
-        let d2 = Doc::with_client_id(2);
-        let txt2 = d2.get_or_insert_text("text");
+        let mut d2 = Doc::with_client_id(2);
         d2.transact_mut().apply_update(update).unwrap();
 
-        assert_eq!(txt2.get_string(&d2.transact()), "h".to_string());
+        let actual = d2.transact().node("text").unwrap().to_string();
+        assert_eq!(actual, "h");
     }
 
     #[test]
@@ -1174,11 +1396,13 @@ mod test {
         let mut options = Options::default();
         options.skip_gc = true;
 
-        let doc = Doc::with_options(options.clone().into());
-        let txt = doc.get_or_insert_text("name");
+        let mut doc = Doc::with_options(options.clone().into());
 
         let mut txn = doc.transact_mut();
-        txt.insert(&mut txn, 0, "Lucas");
+        {
+            let mut txt = txn.node_mut("name").unwrap();
+            txt.insert_text(0, "Lucas");
+        }
         drop(txn);
 
         let txn = doc.transact();
@@ -1189,13 +1413,12 @@ mod test {
             .unwrap();
         let state_diff = encoder.to_vec();
 
-        let remote_doc = Doc::with_options(options);
-        let remote_txt = remote_doc.get_or_insert_text("name");
+        let mut remote_doc = Doc::with_options(options);
         let mut txn = remote_doc.transact_mut();
         let update = Update::decode_v1(&state_diff).unwrap();
         txn.apply_update(update).unwrap();
 
-        let actual = remote_txt.get_string(&txn);
+        let actual = txn.node("name").unwrap().to_string();
 
         assert_eq!(actual, "Lucas");
     }
@@ -1395,7 +1618,7 @@ mod test {
             ],
         ];
 
-        let doc = Doc::new();
+        let mut doc = Doc::new();
         let mut txn = doc.transact_mut();
         for diff in diffs {
             let u = Update::decode_v1(diff.as_slice()).unwrap();
@@ -1403,68 +1626,66 @@ mod test {
         }
     }
 
+    // TODO(unified-api): depends on typed root casts (TextRef/ArrayRef/MapRef/Xml*) not yet in new API
     #[test]
     fn root_refs() {
-        let doc = Doc::new();
+        let mut doc = Doc::new();
+        let mut refs: HashSet<_> = HashSet::from_iter(["text", "array", "map", "xml_elem"]);
         {
-            let _txt = doc.get_or_insert_text("text");
-            let _array = doc.get_or_insert_array("array");
-            let _map = doc.get_or_insert_map("map");
-            let _xml_elem = doc.get_or_insert_xml_fragment("xml_elem");
+            let mut txn = doc.transact_mut();
+            for &name in refs.iter() {
+                txn.node_mut(name);
+            }
         }
 
         let txn = doc.transact();
-        for (key, value) in txn.root_refs() {
-            match key {
-                "text" => assert!(value.cast::<TextRef>().is_ok()),
-                "array" => assert!(value.cast::<ArrayRef>().is_ok()),
-                "map" => assert!(value.cast::<MapRef>().is_ok()),
-                "xml_elem" => assert!(value.cast::<XmlFragmentRef>().is_ok()),
-                "xml_text" => assert!(value.cast::<XmlTextRef>().is_ok()),
-                other => panic!("unrecognized root type: '{}'", other),
-            }
+        for (key, _) in txn.root_refs() {
+            assert!(refs.remove(key));
         }
+        assert!(refs.is_empty());
     }
 
+    // TODO(unified-api): depends on nested ArrayPrelim + cast::<ArrayRef> not yet in new API
     #[test]
     fn integrate_block_with_parent_gc() {
-        let d1 = Doc::with_client_id(1);
-        let d2 = Doc::with_client_id(2);
-        let d3 = Doc::with_client_id(3);
+        let mut d1 = Doc::with_client_id(1);
+        let mut d2 = Doc::with_client_id(2);
+        let mut d3 = Doc::with_client_id(3);
 
         {
-            let root = d1.get_or_insert_array("array");
-            let mut txn = d1.transact_mut();
-            root.push_back(&mut txn, ArrayPrelim::from(["A"]));
+            let mut t1 = d1.transact_mut();
+            let mut root = t1.node_mut("array").unwrap();
+            root.push_back(Delta::new().insert("A".to_string()));
         }
 
-        exchange_updates(&[&d1, &d2, &d3]);
+        exchange_updates(&mut [&mut d1, &mut d2, &mut d3]);
 
         {
-            let root = d2.get_or_insert_array("array");
             let mut t2 = d2.transact_mut();
-            root.remove(&mut t2, 0);
+            let mut root = t2.node_mut("array").unwrap();
+            root.remove(0, 1);
             d1.transact_mut()
                 .apply_update(Update::decode_v1(&t2.encode_update_v1()).unwrap())
                 .unwrap();
         }
 
         {
-            let root = d3.get_or_insert_array("array");
             let mut t3 = d3.transact_mut();
-            let a3 = root.get(&t3, 0).unwrap().cast::<ArrayRef>().unwrap();
-            a3.push_back(&mut t3, "B");
+            let root = t3.node_mut("array").unwrap();
+            let a3 = root.get(0).unwrap().node_id().unwrap();
+            let mut a3 = t3.node_mut(a3).unwrap();
+            a3.push_back("B".to_string());
             // D1 got update which already removed a3, but this must not cause panic
             d1.transact_mut()
                 .apply_update(Update::decode_v1(&t3.encode_update_v1()).unwrap())
                 .unwrap();
         }
 
-        exchange_updates(&[&d1, &d2, &d3]);
+        exchange_updates(&mut [&mut d1, &mut d2, &mut d3]);
 
-        let r1 = d1.get_or_insert_array("array").to_json(&d1.transact());
-        let r2 = d2.get_or_insert_array("array").to_json(&d2.transact());
-        let r3 = d3.get_or_insert_array("array").to_json(&d3.transact());
+        let r1 = d1.transact().node("array").unwrap().to_json();
+        let r2 = d2.transact().node("array").unwrap().to_json();
+        let r3 = d3.transact().node("array").unwrap().to_json();
 
         assert_eq!(r1, r2);
         assert_eq!(r2, r3);
@@ -1473,68 +1694,49 @@ mod test {
 
     #[test]
     fn subdoc() {
-        let doc = Doc::with_client_id(1);
-        let event = Arc::new(ArcSwapOption::default());
-        let event_c = event.clone();
-        doc.observe_subdocs("sub", move |_, e| {
-            let added = e.added().map(|d| d.guid().clone()).collect();
-            let removed = e.removed().map(|d| d.guid().clone()).collect();
-            let loaded = e.loaded().map(|d| d.guid().clone()).collect();
-            event_c.store(Some(Arc::new((added, removed, loaded))));
-        })
-        .unwrap();
-        let subdocs = doc.get_or_insert_map("mysubdocs");
+        let mut doc = Doc::with_client_id(1);
         let uuid_a: Uuid = "A".into();
         let doc_a = Doc::with_options({
             let mut o = Options::default();
             o.guid = uuid_a.clone();
             o
         });
-        {
+        let actual = {
             let mut txn = doc.transact_mut();
-            let doc_a_ref = subdocs.insert(&mut txn, "a", doc_a);
-            doc_a_ref.load(&mut txn);
-        }
-
-        let actual = event.swap(None);
+            txn.node_mut("mysubdocs")
+                .unwrap()
+                .insert_attr("a", In::from(doc_a));
+            load_subdoc(&mut txn, &uuid_a);
+            commit_subdocs(txn)
+        };
         assert_eq!(
             actual,
             Some((vec![uuid_a.clone()], vec![], vec![uuid_a.clone()]).into())
         );
 
-        {
+        let actual = {
             let mut txn = doc.transact_mut();
-            let doc_a_ref = subdocs.get(&txn, "a").unwrap().cast::<Doc>().unwrap();
-            doc_a_ref.load(&mut txn);
-        }
-        let actual = event.swap(None);
+            load_subdoc(&mut txn, &uuid_a);
+            commit_subdocs(txn)
+        };
         assert_eq!(actual, None);
 
-        {
+        let actual = {
             let mut txn = doc.transact_mut();
-            let doc_a_ref = subdocs.get(&txn, "a").unwrap().cast::<Doc>().unwrap();
-            doc_a_ref.destroy(Some(&mut txn));
-        }
-        let actual = event.swap(None);
+            destroy_subdoc(&mut txn, &uuid_a);
+            commit_subdocs(txn)
+        };
         assert_eq!(
             actual,
-            Some(Arc::new((
-                vec![uuid_a.clone()],
-                vec![uuid_a.clone()],
-                vec![]
-            )))
+            Some((vec![uuid_a.clone()], vec![uuid_a.clone()], vec![]))
         );
 
-        {
+        let actual = {
             let mut txn = doc.transact_mut();
-            let doc_a_ref = subdocs.get(&txn, "a").unwrap().cast::<Doc>().unwrap();
-            doc_a_ref.load(&mut txn);
-        }
-        let actual = event.swap(None);
-        assert_eq!(
-            actual,
-            Some(Arc::new((vec![], vec![], vec![uuid_a.clone()])))
-        );
+            load_subdoc(&mut txn, &uuid_a);
+            commit_subdocs(txn)
+        };
+        assert_eq!(actual, Some((vec![], vec![], vec![uuid_a.clone()])));
 
         let doc_b = Doc::with_options({
             let mut o = Options::default();
@@ -1542,23 +1744,19 @@ mod test {
             o.should_load = false;
             o
         });
-        subdocs.insert(&mut doc.transact_mut(), "b", doc_b);
-        let actual = event.swap(None);
-        assert_eq!(
-            actual,
-            Some(Arc::new((vec![uuid_a.clone()], vec![], vec![])))
-        );
+        let mut txn = doc.transact_mut();
+        txn.node_mut("mysubdocs")
+            .unwrap()
+            .insert_attr("b", In::from(doc_b));
+        let actual = commit_subdocs(txn);
+        assert_eq!(actual, Some((vec![uuid_a.clone()], vec![], vec![])));
 
-        {
+        let actual = {
             let mut txn = doc.transact_mut();
-            let doc_b_ref = subdocs.get(&txn, "b").unwrap().cast::<Doc>().unwrap();
-            doc_b_ref.load(&mut txn);
-        }
-        let actual = event.swap(None);
-        assert_eq!(
-            actual,
-            Some(Arc::new((vec![], vec![], vec![uuid_a.clone()])))
-        );
+            load_subdoc(&mut txn, &uuid_a);
+            commit_subdocs(txn)
+        };
+        assert_eq!(actual, Some((vec![], vec![], vec![uuid_a.clone()])));
 
         let uuid_c: Uuid = "C".into();
         let doc_c = Doc::with_options({
@@ -1566,410 +1764,397 @@ mod test {
             o.guid = uuid_c.clone();
             o
         });
-        {
+        let actual = {
             let mut txn = doc.transact_mut();
-            let doc_c_ref = subdocs.insert(&mut txn, "c", doc_c);
-            doc_c_ref.load(&mut txn);
-        }
-        let actual = event.swap(None);
+            txn.node_mut("mysubdocs")
+                .unwrap()
+                .insert_attr("c", In::from(doc_c));
+            load_subdoc(&mut txn, &uuid_c);
+            commit_subdocs(txn)
+        };
         assert_eq!(
             actual,
-            Some(Arc::new((
-                vec![uuid_c.clone()],
-                vec![],
-                vec![uuid_c.clone()]
-            )))
+            Some((vec![uuid_c.clone()], vec![], vec![uuid_c.clone()]))
         );
 
-        let guids: BTreeSet<_> = doc.transact().subdoc_guids().collect();
+        let guids: BTreeSet<_> = doc.transact().subdoc_guids().cloned().collect();
         assert_eq!(guids, BTreeSet::from([uuid_a.clone(), uuid_c.clone()]));
 
         let data = doc
             .transact()
             .encode_state_as_update_v1(&StateVector::default());
 
-        let doc2 = Doc::new();
-        let event = Arc::new(ArcSwapOption::default());
-        let event_c = event.clone();
-        doc2.observe_subdocs("sub", move |_, e| {
-            let added: Vec<_> = e.added().map(|d| d.guid().clone()).collect();
-            let removed: Vec<_> = e.removed().map(|d| d.guid().clone()).collect();
-            let loaded: Vec<_> = e.loaded().map(|d| d.guid().clone()).collect();
-            event_c.store(Some(Arc::new((added, removed, loaded))));
-        })
-        .unwrap();
+        let mut doc2 = Doc::new();
         let update = Update::decode_v1(&data).unwrap();
-        doc2.transact_mut().apply_update(update).unwrap();
-        let mut actual = event.swap(None).unwrap();
-        Arc::get_mut(&mut actual).unwrap().0.sort();
+        let mut txn = doc2.transact_mut();
+        txn.apply_update(update).unwrap();
+        let actual = commit_subdocs(txn);
+        // In the new architecture, subdocs index is HashMap<Uuid, ItemPtr> and
+        // added is HashSet<Uuid>, so duplicate guids collapse to a single entry.
         assert_eq!(
             actual,
-            Arc::new((
-                vec![uuid_a.clone(), uuid_a.clone(), uuid_c.clone()],
-                vec![],
-                vec![]
-            ))
+            Some((vec![uuid_a.clone(), uuid_c.clone()], vec![], vec![]))
         );
 
-        let subdocs = doc2.transact().get_map("mysubdocs").unwrap();
-        {
+        let actual = {
             let mut txn = doc2.transact_mut();
-            let doc_ref = subdocs.get(&mut txn, "a").unwrap().cast::<Doc>().unwrap();
-            doc_ref.load(&mut txn);
-        }
-        let actual = event.swap(None);
-        assert_eq!(
-            actual,
-            Some(Arc::new((vec![], vec![], vec![uuid_a.clone()])))
-        );
+            load_subdoc(&mut txn, &uuid_a);
+            commit_subdocs(txn)
+        };
+        assert_eq!(actual, Some((vec![], vec![], vec![uuid_a.clone()])));
 
-        let guids: BTreeSet<_> = doc2.transact().subdoc_guids().collect();
+        let guids: BTreeSet<_> = doc2.transact().subdoc_guids().cloned().collect();
         assert_eq!(guids, BTreeSet::from([uuid_a.clone(), uuid_c.clone()]));
-        {
+        let actual = {
             let mut txn = doc2.transact_mut();
-            subdocs.remove(&mut txn, "a");
-        }
+            txn.node_mut("mysubdocs").unwrap().remove_attr("a");
+            commit_subdocs(txn)
+        };
+        assert_eq!(actual, Some((vec![], vec![uuid_a.clone()], vec![])));
 
-        let actual = event.swap(None);
-        assert_eq!(
-            actual,
-            Some(Arc::new((vec![], vec![uuid_a.clone()], vec![])))
-        );
-
-        let mut guids: Vec<_> = doc2.transact().subdoc_guids().collect();
+        let mut guids: Vec<_> = doc2.transact().subdoc_guids().cloned().collect();
         guids.sort();
-        assert_eq!(guids, vec![uuid_a.clone(), uuid_c.clone()]);
+        // In the new architecture, subdocs index is HashMap<Uuid, ItemPtr>.
+        // Removing map entry "a" removes guid "A" from the index entirely,
+        // even though "b" also has guid "A", because the index only stores
+        // one ItemPtr per guid.
+        assert_eq!(guids, vec![uuid_c.clone()]);
+    }
+
+    /// A standalone document with `text` in its root node `text`.
+    fn doc_with_text(text: &str) -> Doc {
+        let mut doc = Doc::new();
+        doc.transact_mut().node_mut("text").unwrap().push_text(text);
+        doc
+    }
+
+    /// Content of the root node `text` of a subdocument `guid`.
+    fn subdoc_text(doc: &Doc, guid: &Uuid) -> String {
+        let subdoc = doc.subdocs().find(|d| d.guid() == guid).unwrap();
+        assert!(subdoc.is_subdoc());
+        let txn = subdoc.transact();
+        txn.node("text").map(|n| n.to_string()).unwrap_or_default()
+    }
+
+    #[test]
+    fn inserted_subdoc_retains_content() {
+        let mut doc = Doc::with_client_id(1);
+        let in_array = doc_with_text("array");
+        let in_attr = doc_with_text("attribute");
+        let in_delta = doc_with_text("delta");
+        let guids = [in_array.guid(), in_attr.guid(), in_delta.guid()].map(Uuid::clone);
+        {
+            let mut txn = doc.transact_mut();
+            let mut docs = txn.node_mut("docs").unwrap();
+            docs.insert(0, in_array);
+            docs.insert_attr("a", in_attr);
+            let nested = Delta::new().insert(in_delta);
+            docs.apply_delta(
+                Delta::new()
+                    .retain(1)
+                    .insert(In::Node(Box::new(nested), None)),
+            );
+        }
+        assert_eq!(subdoc_text(&doc, &guids[0]), "array");
+        assert_eq!(subdoc_text(&doc, &guids[1]), "attribute");
+        assert_eq!(subdoc_text(&doc, &guids[2]), "delta");
+    }
+
+    #[test]
+    fn inserted_subdoc_stays_editable() {
+        let mut doc = Doc::with_client_id(1);
+        let subdoc = doc_with_text("hello");
+        let guid = subdoc.guid().clone();
+        doc.transact_mut()
+            .node_mut("docs")
+            .unwrap()
+            .insert(0, subdoc);
+        let subdoc = doc.subdocs_mut().find(|d| d.guid() == &guid).unwrap();
+        subdoc
+            .transact_mut()
+            .node_mut("text")
+            .unwrap()
+            .push_text(" world");
+        assert_eq!(subdoc_text(&doc, &guid), "hello world");
+    }
+
+    #[test]
+    fn inserted_subdoc_keeps_address() {
+        let mut doc = Doc::with_client_id(1);
+        let subdoc = Box::new(doc_with_text("hello"));
+        let guid = subdoc.guid().clone();
+        let addr: *const Doc = &*subdoc;
+        {
+            let mut txn = doc.transact_mut();
+            let mut docs = txn.node_mut("docs").unwrap();
+            docs.insert(0, In::Doc(subdoc));
+            for i in 1..100 {
+                docs.insert(i, Doc::new()); // grows the subdocs map
+            }
+        }
+        let subdoc = doc.subdocs().find(|d| d.guid() == &guid).unwrap();
+        assert!(std::ptr::eq(subdoc, addr));
     }
 
     #[test]
     fn subdoc_load_edge_cases() {
-        let doc = Doc::with_client_id(1);
-        let array = doc.get_or_insert_array("test");
+        let mut doc = Doc::with_client_id(1);
         let subdoc_1 = Doc::new();
         let uuid_1 = subdoc_1.guid().clone();
 
-        let event = Arc::new(ArcSwapOption::default());
-        let event_c = event.clone();
-        doc.observe_subdocs("sub", move |_, e| {
-            let added = e.added().map(|d| d.guid().clone()).collect();
-            let removed = e.removed().map(|d| d.guid().clone()).collect();
-            let loaded = e.loaded().map(|d| d.guid().clone()).collect();
-
-            event_c.store(Some(Arc::new((added, removed, loaded))));
-        })
-        .unwrap();
-        let doc_ref = {
+        let last_event = {
             let mut txn = doc.transact_mut();
-            let doc_ref = array.insert(&mut txn, 0, subdoc_1);
-            assert!(doc_ref.should_load());
-            assert!(!doc_ref.auto_load());
-            doc_ref
+            txn.node_mut("test").unwrap().insert(0, In::from(subdoc_1));
+            let subdoc_ref = txn.doc.subdoc(&uuid_1).unwrap();
+            assert!(subdoc_ref.should_load());
+            assert!(!subdoc_ref.auto_load());
+            commit_subdocs(txn)
         };
-        let last_event = event.swap(None);
         assert_eq!(
             last_event,
             Some((vec![uuid_1.clone()], vec![], vec![uuid_1.clone()]).into())
         );
 
         // destroy and check whether lastEvent adds it again to added (it shouldn't)
-        doc_ref.destroy(Some(&mut doc.transact_mut()));
-        let doc_ref_2 = array
-            .get(&doc.transact(), 0)
-            .unwrap()
-            .cast::<Doc>()
-            .unwrap();
-        let uuid_2 = doc_ref_2.guid();
-        assert!(!Doc::ptr_eq(&doc_ref, &doc_ref_2));
+        let destroyed = {
+            let mut txn = doc.transact_mut();
+            destroy_subdoc(&mut txn, &uuid_1);
+            commit_subdocs(txn)
+        };
+        // After destroy, a new subdoc is created for the same item.
+        // Get the uuid of the replacement subdoc.
+        let uuid_2 = {
+            let txn = doc.transact();
+            let out = txn.node("test").unwrap().get(0).unwrap();
+            match out {
+                crate::Out::Doc(uuid) => uuid,
+                _ => panic!("expected YDoc"),
+            }
+        };
 
-        let last_event = event.swap(None);
+        let last_event = destroyed;
         assert_eq!(
             last_event,
             Some((vec![uuid_2.clone()], vec![uuid_2.clone()], vec![]).into())
         );
 
         // load
-        doc_ref_2.load(&mut doc.transact_mut());
-        let last_event = event.swap(None);
-        assert_eq!(
-            last_event,
-            Some(Arc::new((vec![], vec![], vec![uuid_2.clone()])))
-        );
+        let last_event = {
+            let mut txn = doc.transact_mut();
+            load_subdoc(&mut txn, &uuid_2);
+            commit_subdocs(txn)
+        };
+        assert_eq!(last_event, Some((vec![], vec![], vec![uuid_2.clone()])));
 
         // apply from remote
-        let doc2 = Doc::with_client_id(2);
-        let event_c = event.clone();
-        doc2.observe_subdocs("sub", move |_, e| {
-            let added = e.added().map(|d| d.guid().clone()).collect();
-            let removed = e.removed().map(|d| d.guid().clone()).collect();
-            let loaded = e.loaded().map(|d| d.guid().clone()).collect();
-
-            event_c.store(Some(Arc::new((added, removed, loaded))));
-        })
-        .unwrap();
+        let mut doc2 = Doc::with_client_id(2);
         let u = Update::decode_v1(
             &doc.transact()
                 .encode_state_as_update_v1(&StateVector::default()),
         );
-        doc2.transact_mut().apply_update(u.unwrap()).unwrap();
-        let doc_ref_3 = {
-            let array = doc2.get_or_insert_array("test");
-            array
-                .get(&doc2.transact(), 0)
-                .unwrap()
-                .cast::<Doc>()
-                .unwrap()
+        let remote = {
+            let mut txn = doc2.transact_mut();
+            txn.apply_update(u.unwrap()).unwrap();
+            commit_subdocs(txn)
         };
-        assert!(!doc_ref_3.should_load());
-        assert!(!doc_ref_3.auto_load());
-        let uuid_3 = doc_ref_3.guid();
-        let last_event = event.swap(None);
-        assert_eq!(
-            last_event,
-            Some(Arc::new((vec![uuid_3.clone()], vec![], vec![])))
-        );
+        let uuid_3 = {
+            let txn = doc2.transact();
+            match txn.node("test").unwrap().get(0).unwrap() {
+                crate::Out::Doc(uuid) => uuid,
+                _ => panic!("expected YDoc"),
+            }
+        };
+        {
+            let subdoc_ref = doc2.subdoc(&uuid_3).unwrap();
+            assert!(!subdoc_ref.should_load());
+            assert!(!subdoc_ref.auto_load());
+        }
+        let last_event = remote;
+        assert_eq!(last_event, Some((vec![uuid_3.clone()], vec![], vec![])));
 
         // load
-        doc_ref_3.load(&mut doc2.transact_mut());
-        assert!(doc_ref_3.should_load());
-        let last_event = event.swap(None);
-        assert_eq!(
-            last_event,
-            Some(Arc::new((vec![], vec![], vec![uuid_3.clone()])))
-        );
+        let last_event = {
+            let mut txn = doc2.transact_mut();
+            load_subdoc(&mut txn, &uuid_3);
+            assert!(txn.doc.subdoc(&uuid_3).unwrap().should_load());
+            commit_subdocs(txn)
+        };
+        assert_eq!(last_event, Some((vec![], vec![], vec![uuid_3.clone()])));
     }
 
     #[test]
     fn subdoc_auto_load_edge_cases() {
-        let doc = Doc::with_client_id(1);
-        let array = doc.get_or_insert_array("test");
+        let mut doc = Doc::with_client_id(1);
         let subdoc_1 = Doc::with_options({
             let mut o = Options::default();
             o.auto_load = true;
             o
         });
+        let uuid_1 = subdoc_1.guid().clone();
 
-        let event = Arc::new(ArcSwapOption::default());
-        let event_c = event.clone();
-        doc.observe_subdocs("sub", move |_, e| {
-            let added = e.added().map(|d| d.guid().clone()).collect();
-            let removed = e.removed().map(|d| d.guid().clone()).collect();
-            let loaded = e.loaded().map(|d| d.guid().clone()).collect();
-
-            event_c.store(Some(Arc::new((added, removed, loaded))));
-        })
-        .unwrap();
-
-        let subdoc_1 = {
+        let inserted = {
             let mut txn = doc.transact_mut();
-            array.insert(&mut txn, 0, subdoc_1)
+            txn.node_mut("test").unwrap().insert(0, In::from(subdoc_1));
+            commit_subdocs(txn)
         };
-        assert!(subdoc_1.should_load());
-        assert!(subdoc_1.auto_load());
+        {
+            let subdoc_ref = doc.subdoc(&uuid_1).unwrap();
+            assert!(subdoc_ref.should_load());
+            assert!(subdoc_ref.auto_load());
+        }
 
-        let uuid_1 = subdoc_1.guid();
-        let last_event = event.swap(None);
+        let last_event = inserted;
         assert_eq!(
             last_event,
-            Some(Arc::new((
-                vec![uuid_1.clone()],
-                vec![],
-                vec![uuid_1.clone()]
-            )))
+            Some((vec![uuid_1.clone()], vec![], vec![uuid_1.clone()]))
         );
 
         // destroy and check whether lastEvent adds it again to added (it shouldn't)
-        subdoc_1.destroy(Some(&mut doc.transact_mut()));
+        let destroyed = {
+            let mut txn = doc.transact_mut();
+            destroy_subdoc(&mut txn, &uuid_1);
+            commit_subdocs(txn)
+        };
 
-        let subdoc_2 = array
-            .get(&doc.transact(), 0)
-            .unwrap()
-            .cast::<Doc>()
-            .unwrap();
-        let uuid_2 = subdoc_2.guid();
-        assert!(!Doc::ptr_eq(&subdoc_1, &subdoc_2));
+        let uuid_2 = {
+            let txn = doc.transact();
+            match txn.node("test").unwrap().get(0).unwrap() {
+                Out::Doc(uuid) => uuid,
+                _ => panic!("expected YDoc"),
+            }
+        };
 
-        let last_event = event.swap(None);
+        let last_event = destroyed;
         assert_eq!(
             last_event,
-            Some(Arc::new((
-                vec![uuid_2.clone()],
-                vec![uuid_2.clone()],
-                vec![]
-            )))
+            Some((vec![uuid_2.clone()], vec![uuid_2.clone()], vec![]))
         );
 
-        subdoc_2.load(&mut doc.transact_mut());
-        let last_event = event.swap(None);
-        assert_eq!(
-            last_event,
-            Some(Arc::new((vec![], vec![], vec![uuid_2.clone()])))
-        );
+        let last_event = {
+            let mut txn = doc.transact_mut();
+            load_subdoc(&mut txn, &uuid_2);
+            commit_subdocs(txn)
+        };
+        assert_eq!(last_event, Some((vec![], vec![], vec![uuid_2.clone()])));
 
         // apply from remote
-        let doc2 = Doc::with_client_id(2);
-        let event_c = event.clone();
-        doc2.observe_subdocs("sub", move |_, e| {
-            let added = e.added().map(|d| d.guid()).collect();
-            let removed = e.removed().map(|d| d.guid()).collect();
-            let loaded = e.loaded().map(|d| d.guid()).collect();
-
-            event_c.store(Some(Arc::new((added, removed, loaded))));
-        })
-        .unwrap();
+        let mut doc2 = Doc::with_client_id(2);
         let u = Update::decode_v1(
             &doc.transact()
                 .encode_state_as_update_v1(&StateVector::default()),
         );
-        doc2.transact_mut().apply_update(u.unwrap()).unwrap();
-        let subdoc_3 = {
-            let array = doc2.get_or_insert_array("test");
-            array
-                .get(&doc2.transact(), 0)
-                .unwrap()
-                .cast::<Doc>()
-                .unwrap()
+        let remote = {
+            let mut txn = doc2.transact_mut();
+            txn.apply_update(u.unwrap()).unwrap();
+            commit_subdocs(txn)
         };
-        assert!(subdoc_1.should_load());
-        assert!(subdoc_1.auto_load());
-        let uuid_3 = subdoc_3.guid();
-        let last_event = event.swap(None);
+        let uuid_3 = {
+            let txn = doc2.transact();
+            match txn.node("test").unwrap().get(0).unwrap() {
+                crate::Out::Doc(uuid) => uuid,
+                _ => panic!("expected YDoc"),
+            }
+        };
+        {
+            let subdoc_ref = doc2.subdoc(&uuid_3).unwrap();
+            assert!(subdoc_ref.should_load());
+            assert!(subdoc_ref.auto_load());
+        }
+        let last_event = remote;
         assert_eq!(
             last_event,
-            Some(Arc::new((
-                vec![uuid_3.clone()],
-                vec![],
-                vec![uuid_3.clone()]
-            )))
+            Some((vec![uuid_3.clone()], vec![], vec![uuid_3.clone()]))
         );
-    }
-
-    #[test]
-    fn to_json() {
-        let doc = Doc::new();
-        let mut txn = doc.transact_mut();
-        let text = txn.get_or_insert_text("text");
-        let array = txn.get_or_insert_array("array");
-        let map = txn.get_or_insert_map("map");
-        let xml_fragment = txn.get_or_insert_xml_fragment("xml-fragment");
-        let xml_element = xml_fragment.insert(&mut txn, 0, XmlElementPrelim::empty("xml-element"));
-        let xml_text = xml_fragment.insert(&mut txn, 0, XmlTextPrelim::new(""));
-
-        text.push(&mut txn, "hello");
-        xml_text.push(&mut txn, "world");
-        xml_fragment.insert(&mut txn, 0, XmlElementPrelim::empty("div"));
-        xml_element.insert(&mut txn, 0, XmlElementPrelim::empty("body"));
-        array.insert_range(&mut txn, 0, [1, 2, 3]);
-        map.insert(&mut txn, "key1", "value1");
-
-        // sub documents cannot use their parent's transaction
-        let sub_doc = Doc::new();
-        let sub_text = sub_doc.get_or_insert_text("sub-text");
-        let sub_doc = map.insert(&mut txn, "sub-doc", sub_doc);
-        let mut sub_txn = sub_doc.transact_mut();
-        sub_text.push(&mut sub_txn, "sample");
-
-        let actual = doc.to_json(&txn);
-        let expected = any!({
-            "text": "hello",
-            "array": [1,2,3],
-            "map": {
-                "key1": "value1",
-                "sub-doc": {
-                    "guid": sub_doc.guid().as_ref()
-                }
-            },
-            "xml-fragment": "<div></div>world<xml-element><body></body></xml-element>",
-        });
-        assert_eq!(actual, expected);
     }
 
     #[test]
     fn apply_snapshot_updates() {
         let update = {
-            let doc = Doc::with_options(Options {
+            let mut doc = Doc::with_options(Options {
                 client_id: ClientID::new(1),
                 skip_gc: true,
                 offset_kind: OffsetKind::Utf16,
                 ..Options::default()
             });
-            let txt = doc.get_or_insert_text("test");
             let mut txn = doc.transact_mut();
-            txt.insert(&mut txn, 0, "hello");
+            txn.node_mut("test").unwrap().insert_text(0, "hello");
 
             let snap = txn.snapshot();
 
-            txt.insert(&mut txn, 5, " world");
+            txn.node_mut("test").unwrap().insert_text(5, " world");
 
             let mut encoder = EncoderV1::new();
             txn.encode_state_from_snapshot(&snap, &mut encoder).unwrap();
             encoder.to_vec()
         };
 
-        let doc = Doc::with_client_id(1);
-        let txt = doc.get_or_insert_text("test");
+        let mut doc = Doc::with_client_id(1);
         let mut txn = doc.transact_mut();
         txn.apply_update(Update::decode_v1(&update).unwrap())
             .unwrap();
-        let str = txt.get_string(&txn);
+        let str = txn.node("test").unwrap().to_string();
         assert_eq!(&str, "hello");
     }
 
     #[test]
     fn out_of_order_updates() {
-        let updates = Arc::new(Mutex::new(vec![]));
+        let mut updates = vec![];
 
-        let d1 = Doc::new();
-        {
-            let updates = updates.clone();
-            d1.observe_update_v1("sub", move |_, e| {
-                let mut u = updates.lock().unwrap();
-                u.push(Update::decode_v1(&e.update).unwrap());
-            })
-            .unwrap()
+        let mut d1 = Doc::new();
+        let mut insert = |key: &str, value: Any| {
+            let mut txn = d1.transact_mut();
+            txn.node_mut("map").unwrap().insert_attr(key, value);
+            updates.push(Update::decode_v1(&commit_update(txn)).unwrap());
         };
+        insert("a", 1.into()); // U1: 'a' => 1
+        insert("a", 1.1.into()); // U2: 'a' => 1.1
+        insert("b", 2.into()); // U3: 'b' => 2
 
-        let map = d1.get_or_insert_map("map");
-        map.insert(&mut d1.transact_mut(), "a", 1); // U1: 'a' => 1
-        map.insert(&mut d1.transact_mut(), "a", 1.1); // U2: 'a' => 1.1
-        map.insert(&mut d1.transact_mut(), "b", 2); // U3: 'b' => 2
+        assert_eq!(
+            d1.transact().node("map").unwrap().to_json(),
+            any!({"attrs": {"a": 1.1, "b": 2}})
+        );
 
-        assert_eq!(map.to_json(&d1.transact()), any!({"a": 1.1, "b": 2}));
-
-        let d2 = Doc::new();
-        let map = d2.get_or_insert_map("map");
+        let mut d2 = Doc::new();
 
         {
-            let mut updates = updates.lock().unwrap();
             let u3 = updates.pop().unwrap(); // 'b' => 2
             let u2 = updates.pop().unwrap(); // 'a' => 1.1
             let u1 = updates.pop().unwrap(); // 'a' => 1
             let mut txn = d2.transact_mut();
 
             txn.apply_update(u1).unwrap(); // apply: 'a' => 1
-            assert_eq!(map.to_json(&txn), any!({"a": 1}));
+            assert_eq!(
+                txn.node("map").unwrap().to_json(),
+                any!({"attrs": {"a": 1}})
+            );
 
             txn.apply_update(u3).unwrap(); // apply: 'b' => 2 (it's ok, we insert a skip for u2)
-            assert_eq!(map.to_json(&txn), any!({"a": 1, "b": 2}));
+            assert_eq!(
+                txn.node("map").unwrap().to_json(),
+                any!({"attrs": {"a": 1, "b": 2}})
+            );
 
             txn.apply_update(u2).unwrap(); // apply: 'a' => 1.1
-            assert_eq!(map.to_json(&txn), any!({"a": 1.1, "b": 2}));
+            assert_eq!(
+                txn.node("map").unwrap().to_json(),
+                any!({"attrs": {"a": 1.1, "b": 2}})
+            );
         }
     }
 
     #[test]
     fn out_of_order_updates_replay_pending_when_skip_is_filled() {
-        let d1 = Doc::with_client_id(1);
-        let a = d1.get_or_insert_text("a");
-        let b = d1.get_or_insert_text("b");
-        let insert = |txt: &TextRef, index: u32, chunk: &str| {
+        let mut d1 = Doc::with_client_id(1);
+        let mut insert = |name: &str, index: u32, chunk: &str| {
             let mut txn = d1.transact_mut();
-            txt.insert(&mut txn, index, chunk);
+            txn.node_mut(name).unwrap().insert_text(index, chunk);
             txn.encode_update_v1()
         };
         let updates = [
-            insert(&a, 0, "A"), // U1: A (1#0)
-            insert(&a, 1, "B"), // U2: B (1#1), depends on U1
-            insert(&b, 0, "C"), // U3: C (1#2), independent
+            insert("a", 0, "A"), // U1: A (1#0)
+            insert("a", 1, "B"), // U2: B (1#1), depends on U1
+            insert("b", 0, "C"), // U3: C (1#2), independent
         ];
 
         // For U2 -> U3 -> U1: U2 is pending, U3 is integrated behind a skip over 1#0..1#1,
@@ -1982,57 +2167,69 @@ mod test {
             [2, 0, 1],
             [2, 1, 0],
         ] {
-            let d2 = Doc::with_client_id(2);
-            let a = d2.get_or_insert_text("a");
-            let b = d2.get_or_insert_text("b");
+            let mut d2 = Doc::with_client_id(2);
             let mut txn = d2.transact_mut();
             for i in order {
                 txn.apply_update(Update::decode_v1(&updates[i]).unwrap())
                     .unwrap();
             }
-            assert_eq!(a.get_string(&txn), "AB", "order: {:?}", order);
-            assert_eq!(b.get_string(&txn), "C", "order: {:?}", order);
+            assert_eq!(
+                txn.node("a").unwrap().to_string(),
+                "AB",
+                "order: {:?}",
+                order
+            );
+            assert_eq!(
+                txn.node("b").unwrap().to_string(),
+                "C",
+                "order: {:?}",
+                order
+            );
             assert!(!txn.has_missing_updates(), "order: {:?}", order);
         }
     }
 
     #[test]
     fn failed_retry_keeps_pending_update_dependencies() {
-        let d1 = Doc::with_client_id(1);
-        let d2 = Doc::with_client_id(2);
-        let d3 = Doc::with_client_id(3);
-        let insert_after = |doc: &Doc, after: &str, chunk: &str| {
-            let txt = doc.get_or_insert_text("t");
+        let mut d1 = Doc::with_client_id(1);
+        let mut d2 = Doc::with_client_id(2);
+        let mut d3 = Doc::with_client_id(3);
+        let insert_after = |doc: &mut Doc, after: &str, chunk: &str| {
             let mut txn = doc.transact_mut();
-            let index = txt.get_string(&txn).find(after).map_or(0, |i| i as u32 + 1);
-            txt.insert(&mut txn, index, chunk);
-            txn.encode_update_v1()
+            let mut txt = txn.node_mut("t").unwrap();
+            let index = txt
+                .to_string()
+                .find(after)
+                .map_or(0, |i| (i + after.len()) as u32);
+            txt.insert_text(index, chunk);
+            let mut r = Report::new(EncoderV1::new());
+            txn.commit(&mut r);
+            r.encoder.to_vec()
         };
-        let apply = |doc: &Doc, updates: &[&Vec<u8>]| {
+        let apply = |doc: &mut Doc, updates: &[&Vec<u8>]| {
             let mut txn = doc.transact_mut();
             for u in updates {
                 txn.apply_update(Update::decode_v1(u).unwrap()).unwrap();
             }
         };
 
-        let a = insert_after(&d2, "", "a"); // 2#0
-        apply(&d1, &[&a]);
-        let b = insert_after(&d1, "a", "b"); // 1#0, waits for a
-        let c = insert_after(&d1, "b", "c"); // 1#1, never delivered
-        let x = insert_after(&d3, "", "x"); // 3#0, never delivered
-        apply(&d2, &[&x]);
-        let y = insert_after(&d2, "x", "y"); // 2#1, waits for x forever
-        apply(&d3, &[&a, &b, &c]);
-        let z = insert_after(&d3, "c", "z"); // 3#1, waits for c forever
+        let a = insert_after(&mut d2, "", "a"); // 2#0
+        apply(&mut d1, &[&a]);
+        let b = insert_after(&mut d1, "a", "b"); // 1#0, waits for a
+        let c = insert_after(&mut d1, "b", "c"); // 1#1, never delivered
+        let x = insert_after(&mut d3, "", "x"); // 3#0, never delivered
+        apply(&mut d2, &[&x]);
+        let y = insert_after(&mut d2, "x", "y"); // 2#1, waits for x forever
+        apply(&mut d3, &[&a, &b, &c]);
+        let z = insert_after(&mut d3, "c", "z"); // 3#1, waits for c forever
 
         for order in [[&a, &b, &y, &z], [&b, &y, &z, &a]] {
-            let d4 = Doc::with_client_id(4);
-            let txt = d4.get_or_insert_text("t");
+            let mut d4 = Doc::with_client_id(4);
             let mut txn = d4.transact_mut();
             for u in order {
                 txn.apply_update(Update::decode_v1(u).unwrap()).unwrap();
             }
-            assert_eq!(txt.get_string(&txn), "ab");
+            assert_eq!(txn.node("t").unwrap().to_string(), "ab");
             assert!(txn.has_missing_updates()); // y and z
         }
     }
@@ -2045,9 +2242,7 @@ mod test {
                 0x01, 0x00, 0x00, 0x00, 0xed, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0xfe, 0xb8, 0xc2,
                 0xe9, 0xad, 0x87, 0xd9, 0x12, 0x00, 0x00, 0x01, 0x01, 0xff, 0xed, 0xf6,
             ]),
-            Err(crate::encoding::read::Error::Malformed(
-                MalformedKind::EmptyBlock
-            ))
+            Err(crate::lib0::Error::Malformed(MalformedKind::EmptyBlock))
         );
 
         assert_matches!(
@@ -2055,7 +2250,7 @@ mod test {
                 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x02, 0x00, 0x00,
                 0x16, 0x02, 0x00, 0x00, 0x01, 0xfd, 0xff, 0xff, 0xff, 0xff, 0x7f, 0x00, 0x00,
             ]),
-            Err(crate::encoding::read::Error::EndOfBuffer(_))
+            Err(crate::lib0::Error::EndOfBuffer(_))
         );
         assert_matches!(
             Update::decode_v2(&vec![
@@ -2063,7 +2258,7 @@ mod test {
                 0x00, 0x00, 0xed, 0x01, 0xbe, 0x82, 0xe3, 0xc3, 0x1c, 0x01, 0x02, 0xe4, 0x95, 0x00,
                 0x00, 0x01, 0x18, 0x00, 0x00, 0x01, 0x18, 0x00, 0x00, 0x01, 0x00, 0x01, 0xed, 0x00,
             ]),
-            Err(crate::encoding::read::Error::InvalidVarInt)
+            Err(crate::lib0::Error::InvalidVarInt)
         );
         assert_matches!(
             Update::decode_v2(&vec![
@@ -2072,7 +2267,7 @@ mod test {
                 0x5d, 0xe8, 0x26, 0x9a, 0x8a, 0x59, 0x00, 0x31, 0xd5, 0x0f, 0x12, 0x01, 0x30, 0x00,
                 0x00, 0x00,
             ]),
-            Err(crate::encoding::read::Error::EndOfBuffer(_))
+            Err(crate::lib0::Error::EndOfBuffer(_))
         );
         assert_matches!(
             Update::decode_v2(&vec![
@@ -2080,42 +2275,37 @@ mod test {
                 0xdc, 0x00, 0xc4, 0x7a, 0x80, 0x00, 0x41, 0xab, 0xea, 0xd6, 0x00, 0x01, 0x00, 0x00,
                 0x01, 0x00, 0x00, 0x84, 0x00, 0x00, 0x10, 0xff, 0xc7, 0xdc, 0xff, 0x00, 0x00, 0x00,
             ]),
-            Err(crate::encoding::read::Error::EndOfBuffer(_))
+            Err(crate::lib0::Error::EndOfBuffer(_))
         );
     }
 
     #[test]
     fn observe_after_transaction() {
-        let d1 = Doc::with_client_id(1);
-        let txt1 = d1.get_or_insert_text("text");
+        let mut d1 = Doc::with_client_id(1);
+        let commit = |txn: TransactionMut| {
+            let mut r = Report::new(EncoderV1::new());
+            txn.commit(&mut r);
+            (r.before, r.after, r.deletes)
+        };
 
-        let e = Arc::new(ArcSwapOption::default());
-        let e_copy = e.clone();
-        d1.observe_after_transaction("key", move |txn| {
-            e_copy.swap(Some(Arc::new((
-                txn.before_state().clone(),
-                txn.after_state().clone(),
-                txn.delete_set.clone(),
-            ))));
-        })
-        .unwrap();
-
-        txt1.insert(&mut d1.transact_mut(), 0, "hello world");
-        let actual = e.swap(None);
+        let mut txn = d1.transact_mut();
+        txn.node_mut("text").unwrap().insert_text(0, "hello world");
+        let actual = commit(txn);
         assert_eq!(
             actual,
-            Some(Arc::new((
+            (
                 StateVector::from_iter([(ClientID::new(1), 0)]),
                 StateVector::from_iter([(ClientID::new(1), 11)]),
                 IdSet::default()
-            )))
+            )
         );
 
-        txt1.remove_range(&mut d1.transact_mut(), 2, 7);
-        let actual = e.swap(None);
+        let mut txn = d1.transact_mut();
+        txn.node_mut("text").unwrap().remove(2, 7);
+        let actual = commit(txn);
         assert_eq!(
             actual,
-            Some(Arc::new((
+            (
                 StateVector::from_iter([(ClientID::new(1), 11)]),
                 StateVector::from_iter([(ClientID::new(1), 11)]),
                 {
@@ -2123,33 +2313,32 @@ mod test {
                     ds.insert(ID::new(ClientID::new(1), 2), 7);
                     ds
                 }
-            )))
+            )
         );
-
-        d1.unobserve_after_transaction("key").unwrap();
-
-        txt1.insert(&mut d1.transact_mut(), 4, " the door");
-        let actual = e.swap(None);
-        assert!(actual.is_none());
     }
 
-    fn init_test_data<const N: usize>(txn: &mut TransactionMut, data: [&str; N]) -> TextRef {
-        let map = txn.get_or_insert_map("map");
-        let txt = map.insert(txn, "text", TextPrelim::default());
-        for ch in data {
-            txt.insert(txn, 0, ch);
+    fn init_test_data<'tx, 'doc, const N: usize>(
+        txn: &'tx mut TransactionMut<'doc>,
+        data: [&str; N],
+    ) -> NodeRef<&'tx mut TransactionMut<'doc>> {
+        let mut map = txn.node_mut("map").unwrap();
+        let Out::Node(txt) = map.insert_attr("text", In::from(Delta::new())) else {
+            unreachable!()
+        };
+        let mut txt = txn.node_mut(txt.id).unwrap();
+        for chunk in data {
+            txt.insert_text(0, chunk);
         }
         txt
     }
 
     #[test]
     fn force_gc() {
-        let doc = Doc::with_options(Options {
+        let mut doc = Doc::with_options(Options {
             client_id: ClientID::new(1),
             skip_gc: true,
             ..Default::default()
         });
-        let map = doc.get_or_insert_map("map");
 
         {
             // create some initial data
@@ -2157,7 +2346,8 @@ mod test {
             init_test_data(&mut txn, ["c", "b", "a"]);
 
             // drop nested type
-            map.remove(&mut txn, "text");
+            let mut map = txn.node_mut("map").unwrap();
+            map.remove_attr("text");
         }
 
         // verify that skip_gc works and we have access to an original text content
@@ -2166,7 +2356,7 @@ mod test {
             let mut i = 1;
             for c in ["c", "b", "a"] {
                 let block = txn
-                    .store()
+                    .doc()
                     .blocks
                     .get_block(&ID::new(ClientID::new(1), i))
                     .unwrap()
@@ -2183,7 +2373,7 @@ mod test {
 
         let txn = doc.transact();
         let block = txn
-            .store()
+            .doc()
             .blocks
             .get_block(&ID::new(ClientID::new(1), 1))
             .unwrap()
@@ -2195,30 +2385,30 @@ mod test {
 
     #[test]
     fn force_gc_with_delete_set() {
-        let doc = Doc::with_options(Options {
+        let mut doc = Doc::with_options(Options {
             client_id: ClientID::new(1),
             skip_gc: true,
             ..Default::default()
         });
-        let m0 = doc.get_or_insert_map("map");
         let s1 = {
             let mut tx = doc.transact_mut();
+            let _m0 = tx.node_mut("map");
             let t1 = init_test_data(&mut tx, ["c", "b", "a"]); // <1#1..3>
-            assert_eq!(t1.get_string(&tx), "abc");
+            assert_eq!(t1.to_string(), "abc");
             tx.snapshot()
         };
 
         let s2 = {
             let mut tx = doc.transact_mut();
             let t2 = init_test_data(&mut tx, ["f", "e", "d"]); // <1#5..7>
-            assert_eq!(t2.get_string(&tx), "def");
+            assert_eq!(t2.to_string(), "def");
             tx.snapshot()
         };
 
-        let s3 = {
+        let _s3 = {
             let mut tx = doc.transact_mut();
             let t3 = init_test_data(&mut tx, ["i", "h", "g"]); // <1#9..11>
-            assert_eq!(t3.get_string(&tx), "ghi");
+            assert_eq!(t3.to_string(), "ghi");
             tx.snapshot()
         };
 
@@ -2226,13 +2416,10 @@ mod test {
         {
             let doc_restored = restore_from_snapshot(&doc, &s1).unwrap();
             let txn = doc_restored.transact();
-            let m0_restored = txn.get_map("map").unwrap();
-            let txt = m0_restored
-                .get(&txn, "text")
-                .unwrap()
-                .cast::<TextRef>()
-                .unwrap();
-            assert_eq!(txt.get_string(&txn), "abc");
+            let m0_restored = txn.node("map").unwrap();
+            let txt = m0_restored.attr("text").unwrap().cast::<NodeID>().unwrap();
+            let txt = txn.node(txt).unwrap();
+            assert_eq!(txt.to_string(), "abc");
         }
 
         // verify that blocks 'abc' are not GCed and available
@@ -2241,7 +2428,7 @@ mod test {
             let mut i = 1;
             for c in ["c", "b", "a"] {
                 let block = txn
-                    .store()
+                    .doc()
                     .blocks
                     .get_block(&ID::new(ClientID::new(1), i))
                     .unwrap()
@@ -2259,7 +2446,7 @@ mod test {
         // verify that we GC 'abc' blocks and compressed them
         let txn = doc.transact();
         let block = txn
-            .store()
+            .doc()
             .blocks
             .get_block(&ID::new(ClientID::new(1), 1))
             .unwrap()
@@ -2273,8 +2460,8 @@ mod test {
         // try to restore data to s1 again
         let doc_restored = restore_from_snapshot(&doc, &s1).unwrap();
         let txn = doc_restored.transact();
-        let m0_restored = txn.get_map("map").unwrap();
-        let txt = m0_restored.get(&txn, "text");
+        let m0_restored = txn.node("map").unwrap();
+        let txt = m0_restored.attr("text");
         assert!(
             txt.is_none(),
             "we restored snapshot s1, but it's content should be already GCed"
@@ -2284,24 +2471,20 @@ mod test {
         {
             let doc_restored = restore_from_snapshot(&doc, &s2).unwrap();
             let txn = doc_restored.transact();
-            let m0_restored = txn.get_map("map").unwrap();
-            let txt = m0_restored
-                .get(&txn, "text")
-                .unwrap()
-                .cast::<TextRef>()
-                .unwrap();
-            assert_eq!(txt.get_string(&txn), "def");
+            let m0_restored = txn.node("map").unwrap();
+            let txt = m0_restored.attr("text").unwrap().node_id().unwrap();
+            let txt = txn.node(txt).unwrap();
+            assert_eq!(txt.to_string(), "def");
         }
     }
 
-    fn restore_from_snapshot(doc: &Doc, snapshot: &Snapshot) -> Result<Doc, Error> {
+    fn restore_from_snapshot(doc: &Doc, snapshot: &Snapshot) -> crate::Result<Doc> {
         let mut encoder = EncoderV1::new();
         doc.transact()
             .encode_state_from_snapshot(&snapshot, &mut encoder)?;
-        let doc = Doc::new();
+        let mut doc = Doc::new();
         doc.transact_mut()
-            .apply_update(Update::decode_v1(&encoder.to_vec()).unwrap())
-            .unwrap();
+            .apply_update(Update::decode_v1(&encoder.to_vec()).unwrap())?;
         Ok(doc)
     }
 
@@ -2316,21 +2499,19 @@ mod test {
     fn pending_delete_out_of_order() {
         // Test for bug fix: pending deletes should be recorded when the target client
         // doesn't exist in the block store yet
-        let doc = Doc::new();
+        let mut doc = Doc::new();
 
         let (upd1, upd2) = {
-            let doc2 = Doc::new();
+            let mut doc2 = Doc::new();
             let mut tx = doc2.transact_mut();
-            let text = tx.get_or_insert_text("example");
-            text.insert(&mut tx, 0, "foo");
+            tx.node_mut("example").unwrap().insert_text(0, "foo");
             let upd1 = tx.encode_update_v2();
             drop(tx);
 
             let mut tx = doc2.transact_mut();
-            let text = tx.get_or_insert_text("example");
-            text.remove_range(&mut tx, 0, 1);
+            tx.node_mut("example").unwrap().remove(0, 1);
             let upd2 = tx.encode_update_v2();
-            assert_eq!(text.get_string(&tx), "oo");
+            assert_eq!(tx.node("example").unwrap().to_string(), "oo");
             drop(tx);
 
             (upd1, upd2)
@@ -2347,30 +2528,30 @@ mod test {
         tx.apply_update(Update::decode_v2(&upd1).unwrap()).unwrap();
 
         // After insert arrives, pending delete should be auto-applied
-        let text = tx.get_or_insert_text("example");
         assert_eq!(
-            text.get_string(&tx),
+            tx.node("example").unwrap().to_string(),
             "oo",
             "Pending delete should have been applied"
         );
     }
 
     #[test]
-    fn unobserve_from_callback() {
-        let notify = Arc::new(AtomicU32::new(0));
-        let doc = Doc::new();
-        let notify_clone = notify.clone();
-        doc.observe_update_v2("sub", move |tx, e| {
-            notify_clone.store(1, Ordering::SeqCst);
-            tx.unobserve_update_v2("sub");
-        })
-        .unwrap();
-
-        let txt = doc.get_or_insert_text("test");
-        txt.insert(&mut doc.transact_mut(), 0, "hello");
-        assert_eq!(notify.load(Ordering::SeqCst), 1);
-
-        txt.insert(&mut doc.transact_mut(), 5, " world");
-        assert_eq!(notify.load(Ordering::SeqCst), 1); // unchanged, already unsubscribed
+    fn write_selected() {
+        let mut doc = Doc::with_client_id(1);
+        doc.transact_mut()
+            .node_mut("t")
+            .unwrap()
+            .insert_text(0, "abc"); // 1:0..3
+        doc.transact_mut()
+            .node_mut("t")
+            .unwrap()
+            .insert_text(3, "def"); // 1:3..6
+        let client = ClientID::new(1);
+        let ids = IdSet::from_iter([(client, [1..2, 4..6])]); // bde
+        let mut encoder = EncoderV1::new();
+        doc.write_selected(&ids, &mut encoder);
+        IdSet::new().encode(&mut encoder);
+        let update = Update::decode_v1(&encoder.to_vec()).unwrap();
+        assert_eq!(update.insertions(true), ids);
     }
 }

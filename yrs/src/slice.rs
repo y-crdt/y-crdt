@@ -1,9 +1,9 @@
-use crate::block::{
-    BlockRange, ItemPtr, BLOCK_GC_REF_NUMBER, BLOCK_SKIP_REF_NUMBER, HAS_ORIGIN, HAS_RIGHT_ORIGIN,
-};
-use crate::types::TypePtr;
-use crate::updates::encoder::Encoder;
 use crate::ID;
+use crate::block::{
+    BLOCK_GC_REF_NUMBER, BLOCK_SKIP_REF_NUMBER, BlockRange, HAS_ORIGIN, HAS_RIGHT_ORIGIN, ItemPtr,
+};
+use crate::lib0::Encoder;
+use crate::node::TypePtr;
 use std::ops::Deref;
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -94,7 +94,7 @@ impl From<ItemSlice> for BlockSlice {
 /// blocks without need to splice them.
 ///
 /// If an underlying [Item] needs to be spliced to fit the boundaries defined by a corresponding
-/// [ItemSlice], this can be done with help of transaction (see: [Store::materialize]).
+/// [ItemSlice], this can be done with help of transaction (see: [Doc::materialize]).
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub(crate) struct ItemSlice {
     pub ptr: ItemPtr,
@@ -135,6 +135,12 @@ impl ItemSlice {
         id
     }
 
+    /// Returns [BlockRange] representing part of the item covered by current slice.
+    #[allow(unused)]
+    pub fn range(&self) -> BlockRange {
+        BlockRange::new(self.id(), self.end - self.start + 1)
+    }
+
     /// Trim a number of countable elements from the beginning of a current slice.
     pub(crate) fn trim_start(&mut self, count: u32) {
         debug_assert!(count <= self.len());
@@ -170,19 +176,6 @@ impl ItemSlice {
         self.ptr.is_deleted()
     }
 
-    /// Checks if an underlying [Item] has been marked as countable.
-    pub fn is_countable(&self) -> bool {
-        self.ptr.is_countable()
-    }
-
-    /// Checks if provided `id` exists within the bounds described by current [ItemSlice].
-    pub fn contains_id(&self, id: &ID) -> bool {
-        let myself = self.ptr.id();
-        myself.client == id.client
-            && id.clock >= myself.clock + self.start
-            && id.clock <= myself.clock + self.end
-    }
-
     pub fn encode<E: Encoder>(&self, encoder: &mut E) {
         let item = self.ptr.deref();
         let mut info = item.info();
@@ -206,7 +199,7 @@ impl ItemSlice {
         }
         if cant_copy_parent_info {
             match &item.parent {
-                TypePtr::Branch(branch) => {
+                TypePtr::Node(branch) => {
                     if let Some(block) = branch.item {
                         encoder.write_parent_info(false);
                         encoder.write_left_id(block.id());
@@ -246,6 +239,7 @@ impl ItemSlice {
     ///
     /// If an underlying block is responsible for clock range of [0..10) and current slice is [2..8)
     /// then right slice returned by this method will be [8..10).
+    #[allow(unused)]
     pub fn right(&self) -> Option<ItemSlice> {
         let last_clock = self.ptr.len() - 1;
         if self.end == last_clock {
@@ -266,6 +260,7 @@ impl ItemSlice {
     ///
     /// If an underlying block is responsible for clock range of [0..10) and current slice is [2..8)
     /// then right slice returned by this method will be [0..2).
+    #[allow(unused)]
     pub fn left(&self) -> Option<ItemSlice> {
         if self.start == 0 {
             let item = self.ptr.deref();

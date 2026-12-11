@@ -1,12 +1,11 @@
 [package]
 name = "ywasm"
-version = "0.28.2"
+version = "0.30.0"
 authors = ["Kevin Jahns <kevin.jahns@protonmail.com>", "Bartosz Sypytkowski <b.sypytkowski@gmail.com>"]
 keywords = ["crdt", "wasm", "yrs"]
-edition = "2018"
+edition = "2024"
 license = "MIT"
 description = "High performance implementation of the Yjs CRDT"
-homepage = "https://github.com/yjs/y-crdt/"
 repository = "https://github.com/yjs/y-crdt/"
 readme = "./README.md"
 
@@ -17,25 +16,13 @@ crate-type = ["cdylib", "rlib"]
 default = ["console_error_panic_hook"]
 
 [dependencies]
-yrs = { path = "../yrs", version = "0.28.2", features = ["weak"] }
+yrs = { path = "../yrs", version = "0.30.0" }
 wasm-bindgen = { version = "0.2" }
-serde = { version = "1.0", features = ["derive", "rc"] }
-serde-wasm-bindgen = "0.6"
-base64_light = "0.1"
-
-# The `console_error_panic_hook` crate provides better debugging of panics by
-# logging them with `console.error`. This is great for development, but requires
-# all the `std::fmt` and `std::panicking` infrastructure, so isn't great for
-# code size when deploying.
-console_error_panic_hook = { version = "0.1.7", optional = true }
-
-# `wee_alloc` is a tiny allocator for wasm that is only ~1K in code size
-# compared to the default allocator's ~10K. It is slower than the default
-# allocator, however.
-#
-# Unfortunately, `wee_alloc` requires nightly Rust when targeting wasm for now.
-wee_alloc = { version = "0.4.5", optional = true }
 js-sys = "0.3"
 
-[dev-dependencies]
+# Logs panics with `console.error` (see `setPanicHook`).
+console_error_panic_hook = { version = "0.1.7", optional = true }
 
+# wasm-opt flags of the `release-wasm` profile (wasm-pack applies `custom` to `--profile` builds)
+[package.metadata.wasm-pack.profile.custom]
+wasm-opt = ["-Oz"]

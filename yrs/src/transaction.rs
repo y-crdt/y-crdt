@@ -1,23 +1,18 @@
-use crate::block::{Block, BlockRange, Item, ItemContent, ItemPosition, ItemPtr, Prelim, ID};
-use crate::branch::{Branch, BranchPtr};
-use crate::doc::DocAddr;
-use crate::error::{Error, UpdateError};
-use crate::event::SubdocsEvent;
+use crate::block::{ID, Item, ItemContent, ItemPtr};
+use crate::formatter::{DefaultFormatter, DeltaFormatter};
 use crate::gc::GCCollector;
 use crate::id_set::DeleteSet;
-use crate::iter::TxnIterator;
-use crate::slice::BlockSlice;
-use crate::store::{Store, StoreEvents, SubdocGuids, SubdocsIter};
-use crate::types::{Event, Events, RootRef, TypePtr, TypeRef};
+use crate::lib0::{Encode, Encoder, EncoderV1, EncoderV2};
+use crate::node::{Node, NodePtr, TypePtr, TypeRef};
+use crate::node_ref::get_delta;
+use crate::reporter::{NoReporter, Reporter};
+use crate::undo::{Scope, UndoStack};
 use crate::update::Update;
-use crate::updates::encoder::{Encode, Encoder, EncoderV1, EncoderV2};
 use crate::utils::OptionExt;
 use crate::{
-    merge_updates_v1, merge_updates_v2, Any, ArrayRef, BranchID, Doc, IdSet, MapRef, Out, Snapshot,
-    StateVector, TextRef, Transact, TransactionCleanupEvent, UpdateEvent, XmlElementRef,
-    XmlFragmentRef, XmlTextRef,
+    Any, Delta, Doc, IdSet, In, NodeID, NodeRef, Out, Snapshot, StateVector, Uuid,
+    merge_updates_v1, merge_updates_v2,
 };
-use async_lock::{RwLockReadGuard, RwLockWriteGuard};
 use smallvec::SmallVec;
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -26,354 +21,11 @@ use std::hash::Hash;
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::OnceLock;
+// ReadTxn and WriteTxn traits have been replaced by generic impl blocks on Transaction<D>.
+// Use Transaction<&Doc> for read-only access and Transaction<&mut Doc> for read-write access.
 
-/// Trait defining read capabilities present in a transaction. Implemented by both lightweight
-/// [read-only](Transaction) and [read-write](TransactionMut) transactions.
-pub trait ReadTxn: Sized {
-    fn store(&self) -> &Store;
-
-    /// Returns state vector describing current state of the updates.
-    fn state_vector(&self) -> StateVector {
-        self.store().blocks.get_state_vector()
-    }
-
-    /// Returns a snapshot which describes a current state of updates and removals made within
-    /// the corresponding document.
-    fn snapshot(&self) -> Snapshot {
-        let store = self.store();
-        let blocks = &store.blocks;
-        let sv = blocks.get_state_vector();
-        let ds = IdSet::from_store(blocks);
-        Snapshot::new(sv, ds)
-    }
-
-    /// Encodes all changes from current transaction block store up to a given `snapshot`.
-    /// This enables to encode state of a document at some specific point in the past.
-    fn encode_state_from_snapshot<E: Encoder>(
-        &self,
-        snapshot: &Snapshot,
-        encoder: &mut E,
-    ) -> Result<(), Error> {
-        self.store().encode_state_from_snapshot(snapshot, encoder)
-    }
-
-    /// Encodes the difference between remote peer state given its `state_vector` and the state
-    /// of a current local peer.
-    ///
-    /// # Differences between alternative methods
-    ///
-    /// - [Self::encode_state_as_update] encodes full document state including pending updates and
-    /// entire delete set.
-    /// - [Self::encode_diff] encodes only the difference between the current state and
-    /// the given state vector, including entire delete set. Pending updates are not included.
-    /// - [TransactionMut::encode_update] encodes only inserts and deletes made within the scope
-    /// of the current transaction.
-    fn encode_diff<E: Encoder>(&self, state_vector: &StateVector, encoder: &mut E) {
-        self.store().encode_diff(state_vector, encoder)
-    }
-
-    /// Encodes the difference between remote peer state given its `state_vector` and the state
-    /// of a current local peer, using lib0 v1 encoding.
-    ///
-    /// # Differences between alternative methods
-    ///
-    /// - [Self::encode_state_as_update_v1] encodes full document state including pending updates
-    /// and entire delete set.
-    /// - [Self::encode_diff_v1] encodes only the difference between the current state and
-    /// the given state vector, including entire delete set. Pending updates are not included.
-    /// - [TransactionMut::encode_update_v1] encodes only inserts and deletes made within the scope
-    /// of the current transaction.
-    fn encode_diff_v1(&self, state_vector: &StateVector) -> Vec<u8> {
-        let mut encoder = EncoderV1::new();
-        self.encode_diff(state_vector, &mut encoder);
-        encoder.to_vec()
-    }
-
-    /// Encodes the difference between remote peer state given its `state_vector` and the state
-    /// of a current local peer, using lib0 v2 encoding.
-    ///
-    /// # Differences between alternative methods
-    ///
-    /// - [Self::encode_state_as_update_v2] encodes full document state including pending updates
-    /// and entire delete set.
-    /// - [Self::encode_diff_v2] encodes only the difference between the current state and
-    /// the given state vector, including entire delete set. Pending updates are not included.
-    /// - [TransactionMut::encode_update_v2] encodes only inserts and deletes made within the scope
-    /// of the current transaction.
-    fn encode_diff_v2(&self, state_vector: &StateVector) -> Vec<u8> {
-        let mut encoder = EncoderV2::new();
-        self.encode_diff(state_vector, &mut encoder);
-        encoder.to_vec()
-    }
-
-    /// Encodes the difference between remote peer state given its `state_vector` and the state
-    /// of a current local peer. Also includes pending updates which were not yet integrated into
-    /// the main document state and entire delete set.
-    ///
-    /// # Differences between alternative methods
-    ///
-    /// - [Self::encode_state_as_update] encodes full document state including pending updates and
-    /// entire delete set.
-    /// - [Self::encode_diff] encodes only the difference between the current state and
-    /// the given state vector, including entire delete set. Pending updates are not included.
-    /// - [TransactionMut::encode_update] encodes only inserts and deletes made within the scope
-    /// of the current transaction.
-    fn encode_state_as_update<E: Encoder>(&self, sv: &StateVector, encoder: &mut E) {
-        let store = self.store();
-        store.write_blocks_from(sv, encoder);
-        let ds = IdSet::from_store(&store.blocks);
-        ds.encode(encoder);
-    }
-
-    /// Encodes the difference between remote peer state given its `state_vector` and the state
-    /// of a current local peer, using lib0 v1 encoding. Also includes pending updates which were
-    /// not yet integrated into the main document state and entire delete set.
-    ///
-    /// # Differences between alternative methods
-    ///
-    /// - [Self::encode_state_as_update_v1] encodes full document state including pending updates
-    /// and entire delete set.
-    /// - [Self::encode_diff_v1] encodes only the difference between the current state and
-    /// the given state vector, including entire delete set. Pending updates are not included.
-    /// - [TransactionMut::encode_update_v1] encodes only inserts and deletes made within the scope
-    /// of the current transaction.
-    fn encode_state_as_update_v1(&self, sv: &StateVector) -> Vec<u8> {
-        let mut encoder = EncoderV1::new();
-        self.encode_state_as_update(sv, &mut encoder);
-        // check for pending data
-        merge_pending_v1(encoder.to_vec(), self.store())
-    }
-
-    /// Encodes the difference between remote peer state given its `state_vector` and the state
-    /// of a current local peer, using lib0 v2 encoding. Also includes pending updates which were
-    /// not yet integrated into the main document state and entire delete set.
-    ///
-    /// # Differences between alternative methods
-    ///
-    /// - [Self::encode_state_as_update_v2] encodes full document state including pending updates
-    /// and entire delete set.
-    /// - [Self::encode_diff_v2] encodes only the difference between the current state and
-    /// the given state vector, including entire delete set. Pending updates are not included.
-    /// - [TransactionMut::encode_update_v2] encodes only inserts and deletes made within the scope
-    /// of the current transaction.
-    fn encode_state_as_update_v2(&self, sv: &StateVector) -> Vec<u8> {
-        let mut encoder = EncoderV2::new();
-        self.encode_state_as_update(sv, &mut encoder);
-
-        // check for pending data
-        merge_pending_v2(encoder.to_vec(), self.store())
-    }
-
-    /// Returns an iterator over top level (root) shared types available in current [Doc].
-    fn root_refs(&self) -> RootRefs {
-        let store = self.store();
-        RootRefs(store.types.iter())
-    }
-
-    /// Returns a collection of globally unique identifiers of sub documents linked within
-    /// the structures of this document store.
-    fn subdoc_guids(&self) -> SubdocGuids {
-        let store = self.store();
-        store.subdoc_guids()
-    }
-
-    /// Returns a collection of sub documents linked within the structures of this document store.
-    fn subdocs(&self) -> SubdocsIter {
-        let store = self.store();
-        store.subdocs()
-    }
-
-    /// Returns a [TextRef] data structure stored under a given `name`. Text structures are used for
-    /// collaborative text editing: they expose operations to append and remove chunks of text,
-    /// which are free to execute concurrently by multiple peers over remote boundaries.
-    ///
-    /// If not structure under defined `name` existed before, [None] will be returned.
-    ///
-    /// If a structure under defined `name` already existed, but its type was different it will be
-    /// reinterpreted as a text (in such case a sequence component of complex data type will be
-    /// interpreted as a list of text chunks).
-    #[inline]
-    fn get_text<N: Into<Arc<str>>>(&self, name: N) -> Option<TextRef> {
-        TextRef::root(name).get(self)
-    }
-
-    /// Returns an [ArrayRef] data structure stored under a given `name`. Array structures are used for
-    /// storing a sequences of elements in ordered manner, positioning given element accordingly
-    /// to its index.
-    ///
-    /// If not structure under defined `name` existed before, [None] will be returned.
-    ///
-    /// If a structure under defined `name` already existed, but its type was different it will be
-    /// reinterpreted as an array (in such case a sequence component of complex data type will be
-    /// interpreted as a list of inserted values).
-    #[inline]
-    fn get_array<N: Into<Arc<str>>>(&self, name: N) -> Option<ArrayRef> {
-        ArrayRef::root(name).get(self)
-    }
-
-    /// Returns a [MapRef] data structure stored under a given `name`. Maps are used to store key-value
-    /// pairs associated. These values can be primitive data (similar but not limited to
-    /// a JavaScript Object Notation) as well as other shared types (Yrs maps, arrays, text
-    /// structures etc.), enabling to construct a complex recursive tree structures.
-    ///
-    /// If not structure under defined `name` existed before, [None] will be returned.
-    ///
-    /// If a structure under defined `name` already existed, but its type was different it will be
-    /// reinterpreted as a map (in such case a map component of complex data type will be
-    /// interpreted as native map).
-    #[inline]
-    fn get_map<N: Into<Arc<str>>>(&self, name: N) -> Option<MapRef> {
-        MapRef::root(name).get(self)
-    }
-
-    /// Returns a [XmlFragmentRef] data structure stored under a given `name`. XML elements represent
-    /// nodes of XML document. They can contain attributes (key-value pairs, both of string type)
-    /// and other nested XML elements or text values, which are stored in their insertion
-    /// order.
-    ///
-    /// If not structure under defined `name` existed before, [None] will be returned.
-    ///
-    /// If a structure under defined `name` already existed, but its type was different it will be
-    /// reinterpreted as a XML element (in such case a map component of complex data type will be
-    /// interpreted as map of its attributes, while a sequence component - as a list of its child
-    /// XML nodes).
-    #[inline]
-    fn get_xml_fragment<N: Into<Arc<str>>>(&self, name: N) -> Option<XmlFragmentRef> {
-        XmlFragmentRef::root(name).get(self)
-    }
-
-    fn get<S: AsRef<str>>(&self, name: S) -> Option<Out> {
-        let value = self.store().types.get(name.as_ref())?;
-        let ptr = BranchPtr::from(&*value);
-        match &ptr.type_ref {
-            TypeRef::Array => Some(Out::YArray(ArrayRef::from(ptr))),
-            TypeRef::Map => Some(Out::YMap(MapRef::from(ptr))),
-            TypeRef::Text => Some(Out::YText(TextRef::from(ptr))),
-            TypeRef::XmlElement(_) => Some(Out::YXmlElement(XmlElementRef::from(ptr))),
-            TypeRef::XmlFragment => Some(Out::YXmlFragment(XmlFragmentRef::from(ptr))),
-            TypeRef::XmlHook => None,
-            TypeRef::XmlText => Some(Out::YXmlText(XmlTextRef::from(ptr))),
-            TypeRef::SubDoc => Some(Out::YDoc(ptr.as_subdoc()?)),
-            #[cfg(feature = "weak")]
-            TypeRef::WeakLink(_) => Some(Out::YWeakLink(crate::WeakRef::from(ptr))),
-            TypeRef::Undefined => Some(Out::UndefinedRef(ptr)),
-        }
-    }
-
-    /// If current document has been inserted as a sub-document, returns a reference to a parent
-    /// document, which contains it.
-    fn parent_doc(&self) -> Option<Doc> {
-        if let Some(item) = self.store().parent.as_deref() {
-            if let ItemContent::Doc(parent_doc, _) = &item.content {
-                return parent_doc.clone();
-            }
-        }
-
-        None
-    }
-
-    /// If current document has been inserted as a sub-document, returns its [BranchID].
-    fn branch_id(&self) -> Option<BranchID> {
-        if let Some(item) = self.store().parent {
-            Some(BranchID::Nested(item.id))
-        } else {
-            None
-        }
-    }
-
-    /// Returns `true` if current document has any pending updates that are not yet
-    /// integrated into the document.
-    fn has_missing_updates(&self) -> bool {
-        let store = self.store();
-        store.pending.is_some() || store.pending_ds.is_some()
-    }
-}
-
-pub trait WriteTxn: Sized {
-    fn store_mut(&mut self) -> &mut Store;
-    fn subdocs_mut(&mut self) -> &mut Subdocs;
-
-    /// Returns a [TextRef] data structure stored under a given `name`. Text structures are used for
-    /// collaborative text editing: they expose operations to append and remove chunks of text,
-    /// which are free to execute concurrently by multiple peers over remote boundaries.
-    ///
-    /// If no structure under defined `name` existed before, it will be created and returned
-    /// instead.
-    ///
-    /// If a structure under defined `name` already existed, but its type was different it will be
-    /// reinterpreted as a text (in such case a sequence component of complex data type will be
-    /// interpreted as a list of text chunks).
-    fn get_or_insert_text<N: Into<Arc<str>>>(&mut self, name: N) -> TextRef {
-        TextRef::root(name).get_or_create(self)
-    }
-
-    /// Returns a [MapRef] data structure stored under a given `name`. Maps are used to store key-value
-    /// pairs associated. These values can be primitive data (similar but not limited to
-    /// a JavaScript Object Notation) as well as other shared types (Yrs maps, arrays, text
-    /// structures etc.), enabling to construct a complex recursive tree structures.
-    ///
-    /// If no structure under defined `name` existed before, it will be created and returned
-    /// instead.
-    ///
-    /// If a structure under defined `name` already existed, but its type was different it will be
-    /// reinterpreted as a map (in such case a map component of complex data type will be
-    /// interpreted as native map).
-    fn get_or_insert_map<N: Into<Arc<str>>>(&mut self, name: N) -> MapRef {
-        MapRef::root(name).get_or_create(self)
-    }
-
-    /// Returns an [ArrayRef] data structure stored under a given `name`. Array structures are used for
-    /// storing a sequences of elements in ordered manner, positioning given element accordingly
-    /// to its index.
-    ///
-    /// If no structure under defined `name` existed before, it will be created and returned
-    /// instead.
-    ///
-    /// If a structure under defined `name` already existed, but its type was different it will be
-    /// reinterpreted as an array (in such case a sequence component of complex data type will be
-    /// interpreted as a list of inserted values).
-    fn get_or_insert_array<N: Into<Arc<str>>>(&mut self, name: N) -> ArrayRef {
-        ArrayRef::root(name).get_or_create(self)
-    }
-
-    /// Returns a [XmlFragmentRef] data structure stored under a given `name`. XML elements represent
-    /// nodes of XML document. They can contain attributes (key-value pairs, both of string type)
-    /// as well as other nested XML elements or text values, which are stored in their insertion
-    /// order.
-    ///
-    /// If no structure under defined `name` existed before, it will be created and returned
-    /// instead.
-    ///
-    /// If a structure under defined `name` already existed, but its type was different it will be
-    /// reinterpreted as a XML element (in such case a map component of complex data type will be
-    /// interpreted as map of its attributes, while a sequence component - as a list of its child
-    /// XML nodes).
-    fn get_or_insert_xml_fragment<N: Into<Arc<str>>>(&mut self, name: N) -> XmlFragmentRef {
-        XmlFragmentRef::root(name).get_or_create(self)
-    }
-
-    /// Prunes a pending updates from the current document and returns them.
-    /// Returns `None` if current document didn't have any pending updates.
-    fn prune_pending(&mut self) -> Option<Update> {
-        let mut merge = Vec::with_capacity(2);
-        let store = self.store_mut();
-        if let Some(pending) = store.pending.take() {
-            merge.push(pending.update);
-        }
-        if let Some(pending_ds) = store.pending_ds.take() {
-            let mut u = Update::new();
-            u.delete_set = pending_ds.clone();
-            merge.push(u);
-        }
-        if merge.is_empty() {
-            None
-        } else {
-            Some(Update::merge_updates(merge))
-        }
-    }
-}
-
-fn merge_pending_v1(update: Vec<u8>, store: &Store) -> Vec<u8> {
+fn merge_pending_v1(update: Vec<u8>, store: &Doc) -> Vec<u8> {
     let mut merge = VecDeque::new();
     if let Some(pending) = store.pending.as_ref() {
         merge.push_back(pending.update.encode_v1());
@@ -391,7 +43,7 @@ fn merge_pending_v1(update: Vec<u8>, store: &Store) -> Vec<u8> {
     }
 }
 
-fn merge_pending_v2(update: Vec<u8>, store: &Store) -> Vec<u8> {
+fn merge_pending_v2(update: Vec<u8>, store: &Doc) -> Vec<u8> {
     let mut merge = VecDeque::new();
     if let Some(pending) = store.pending.as_ref() {
         merge.push_back(pending.update.encode_v2());
@@ -409,83 +61,54 @@ fn merge_pending_v2(update: Vec<u8>, store: &Store) -> Vec<u8> {
     }
 }
 
-macro_rules! define_doc_observer {
-    (
-        $(#[doc = $doc:literal])*
-        $observe:ident, $unobserve:ident,
-        $field:ident, $($bound:tt)+
-    ) => {
-        $(#[doc = $doc])*
-        #[cfg(feature = "sync")]
-        pub fn $observe<K, F>(&mut self, key: K, f: F)
-        where
-            K: Into<Origin>,
-            F: $($bound)+ + Send + Sync + 'static,
-        {
-            let events = self.store.events.get_or_init();
-            events.$field.subscribe(key.into(), Box::new(f));
-        }
-
-        $(#[doc = $doc])*
-        #[cfg(not(feature = "sync"))]
-        pub fn $observe<K, F>(&mut self, key: K, f: F)
-        where
-            K: Into<Origin>,
-            F: $($bound)+ + 'static,
-        {
-            let events = self.store.events.get_or_init();
-            events.$field.subscribe(key.into(), Box::new(f));
-        }
-
-        pub fn $unobserve<K>(&self, key: K) -> bool
-        where
-            K: Into<Origin>,
-        {
-            if let Some(events) = self.store.events.as_ref() {
-                events.$field.unsubscribe(&key.into())
-            } else {
-                false
-            }
-        }
-    };
+/// A handle used by a [Transaction] to access its [Doc].
+///
+/// Handles which return a document from [DocHandle::try_doc_mut] (eg. `&mut Doc`) give read-write
+/// transactions, the others (eg. `&Doc`) give read-only ones.
+pub trait DocHandle: Deref<Target = Doc> {
+    /// Returns a mutable reference to a document, if current handle allows writes.
+    /// Used to commit read-write transactions when they are dropped.
+    fn try_doc_mut(&mut self) -> Option<&mut Doc>;
 }
 
-/// A very lightweight read-only transaction. These transactions are guaranteed to not modify the
-/// contents of an underlying [Doc] and can be used to read it or for serialization purposes.
-/// For this reason it's allowed to have a multiple active read-only transactions, but it's
-/// not allowed to have any active [read-write transactions](TransactionMut) at the same time.
-#[derive(Debug)]
-pub struct Transaction<'doc> {
-    store: RwLockReadGuard<'doc, Store>,
-}
-
-impl<'doc> Transaction<'doc> {
-    pub(crate) fn new(store: RwLockReadGuard<'doc, Store>) -> Self {
-        Transaction { store }
-    }
-}
-
-impl<'doc> ReadTxn for Transaction<'doc> {
+impl DocHandle for &Doc {
     #[inline]
-    fn store(&self) -> &Store {
-        self.store.deref()
+    fn try_doc_mut(&mut self) -> Option<&mut Doc> {
+        None
     }
 }
 
-/// Read-write transaction. It can be used to modify an underlying state of the corresponding [Doc].
-/// Read-write transactions require an exclusive access to document store - only one such
-/// transaction can be present per [Doc] at the same time (read-only [Transaction]s are not allowed
-/// to coexists at the same time as well).
+impl DocHandle for &mut Doc {
+    #[inline]
+    fn try_doc_mut(&mut self) -> Option<&mut Doc> {
+        Some(self)
+    }
+}
+
+/// A transaction provides a controlled scope for reading and writing to a [Doc].
 ///
-/// This transaction type stores the information about all of the changes performed in its scope.
-/// These will be used during [TransactionMut::commit] call to optimize metadata of incoming updates,
-/// triggering necessary event callbacks etc. For performance reasons it's preferred to batch as
-/// many updates as possible using the same transaction.
+/// - `Transaction<&Doc>` is a lightweight **read-only** transaction.
+/// - `Transaction<&mut Doc>` (aka [`TransactionMut`]) is a **read-write** transaction that
+///   tracks changes and auto-commits when dropped.
+/// - `Transaction<D>` works over any other [DocHandle] implementation.
 ///
-/// In Yrs transactions are always auto-committing all of their changes when dropped. Rollbacks are
-/// not supported (if some operations needs to be undone, this can be achieved using [UndoManager])
-pub struct TransactionMut<'doc> {
-    pub(crate) store: RwLockWriteGuard<'doc, Store>,
+/// Read-write transactions store information about all changes performed in their scope.
+/// These are used during [`Transaction::commit`] to optimize metadata and report changes.
+/// For performance, batch as many updates as possible in a single transaction.
+///
+/// Rollbacks are not supported. Use [UndoManager] to undo operations.
+#[repr(C)]
+pub struct Transaction<D: DocHandle> {
+    pub(crate) doc: D,
+    pub(crate) state: Option<Box<TransactionState>>,
+}
+
+/// Backward-compatible alias for a read-write transaction.
+pub type TransactionMut<'doc> = Transaction<&'doc mut Doc>;
+
+/// Mutable state accumulated during a read-write transaction. Tracks inserts, deletes,
+/// changed types, and other metadata needed for commit.
+pub struct TransactionState {
     /// State vector of a current transaction at the moment of its creation.
     before_state: OnceCell<StateVector>,
     /// Current state vector of a transaction, which includes all performed updates.
@@ -499,86 +122,52 @@ pub struct TransactionMut<'doc> {
     pub(crate) cleanups: IdSet,
     /// All types that were directly modified (property added or child inserted/deleted).
     /// New types are not included in this Set.
-    pub(crate) changed: HashMap<TypePtr, HashSet<Option<Arc<str>>>>,
-    pub(crate) changed_parent_types: Vec<BranchPtr>,
+    pub(crate) changed: HashMap<NodePtr, HashSet<Option<Arc<str>>>>,
+    pub(crate) changed_parent_types: Vec<NodePtr>,
     pub(crate) subdocs: Option<Box<Subdocs>>,
     pub(crate) origin: Option<Origin>,
-    doc: Doc,
-    local: bool,
+    pub(crate) local: bool,
+    pub(crate) attributed_deletes: Option<IdSet>,
+    /// Set by [crate::undo::UndoManager::undo]/[crate::undo::UndoManager::redo], so that
+    /// [crate::undo::UndoManager::track] ignores this transaction.
+    pub(crate) undo_redo: bool,
     committed: bool,
     needs_cleanup: bool,
 }
 
-impl<'doc> ReadTxn for TransactionMut<'doc> {
-    #[inline]
-    fn store(&self) -> &Store {
-        self.store.deref()
-    }
-}
-
-impl<'doc> WriteTxn for TransactionMut<'doc> {
-    #[inline]
-    fn store_mut(&mut self) -> &mut Store {
-        self.store.deref_mut()
-    }
-
-    fn subdocs_mut(&mut self) -> &mut Subdocs {
-        self.subdocs.get_or_init()
-    }
-}
-
-impl<'doc> Drop for TransactionMut<'doc> {
-    fn drop(&mut self) {
-        self.commit()
-    }
-}
-
-impl<'doc> TransactionMut<'doc> {
-    pub(crate) fn new(
-        doc: Doc,
-        store: RwLockWriteGuard<'doc, Store>,
-        origin: Option<Origin>,
-    ) -> Self {
-        TransactionMut {
-            store,
-            doc,
-            origin,
+impl TransactionState {
+    pub fn new(origin: Option<Origin>) -> Self {
+        TransactionState {
             before_state: OnceCell::new(),
+            after_state: OnceCell::new(),
             merge_blocks: Vec::default(),
             delete_set: IdSet::new(),
             insert_set: IdSet::new(),
             cleanups: IdSet::new(),
-            after_state: OnceCell::new(),
             changed: HashMap::default(),
             changed_parent_types: Vec::default(),
             subdocs: None,
+            origin,
             local: true,
+            attributed_deletes: None,
+            undo_redo: false,
             committed: false,
             needs_cleanup: false,
         }
     }
+}
 
-    /// Check, if there were any changes registered within the scope of this transaction.
-    pub fn has_changes(&self) -> bool {
-        !(self.insert_set.is_empty() && self.delete_set.is_empty())
+impl Default for TransactionState {
+    fn default() -> Self {
+        Self::new(None)
     }
+}
 
-    pub fn doc(&self) -> &Doc {
-        &self.doc
-    }
-
-    pub fn events(&self) -> Option<&StoreEvents> {
-        self.store.events.as_deref()
-    }
-
-    pub fn events_mut(&mut self) -> &mut StoreEvents {
-        self.store.events.get_or_init()
-    }
-
-    /// Corresponding document's state vector at the moment when current transaction was created.
-    pub fn before_state(&self) -> &StateVector {
+impl TransactionState {
+    /// State vector of a `doc` at the moment when current transaction was created.
+    pub(crate) fn before_state(&self, doc: &Doc) -> &StateVector {
         self.before_state.get_or_init(|| {
-            let mut sv = self.store.blocks.get_state_vector();
+            let mut sv = doc.blocks.get_state_vector();
             for (client, ranges) in self.insert_set.iter() {
                 if let Some(clock) = ranges.clock_start() {
                     sv.set_min(*client, clock);
@@ -588,10 +177,10 @@ impl<'doc> TransactionMut<'doc> {
         })
     }
 
-    /// State vector of the transaction after [Transaction::commit] has been called.
-    pub fn after_state(&self) -> &StateVector {
+    /// State vector of a `doc` including all updates performed by current transaction.
+    pub(crate) fn after_state(&self, doc: &Doc) -> &StateVector {
         self.after_state.get_or_init(|| {
-            let mut sv = self.store.blocks.get_state_vector();
+            let mut sv = doc.blocks.get_state_vector();
             for (client, ranges) in self.insert_set.iter() {
                 if let Some(clock) = ranges.clock_end() {
                     sv.set_max(*client, clock);
@@ -600,67 +189,233 @@ impl<'doc> TransactionMut<'doc> {
             sv
         })
     }
+}
+
+/// Ensures that the transaction state is initialized, creating it on demand if needed.
+#[inline]
+pub(crate) fn ensure_state(state: &mut Option<Box<TransactionState>>) -> &mut TransactionState {
+    state.get_or_insert_with(new_state)
+}
+
+/// Kept out of line, so that [ensure_state] callers don't inline the allocation path.
+#[cold]
+#[inline(never)]
+fn new_state() -> Box<TransactionState> {
+    Box::new(TransactionState::default())
+}
+
+/// Read methods — available on all transactions.
+impl<D: DocHandle> Transaction<D> {
+    /// Returns a reference to the [Doc] that this transaction operates on.
+    #[inline]
+    pub fn doc(&self) -> &Doc {
+        &self.doc
+    }
+
+    /// Returns state vector describing current state of the updates.
+    pub fn state_vector(&self) -> StateVector {
+        self.doc().blocks.get_state_vector()
+    }
+
+    /// Returns a snapshot which describes a current state of updates and removals made within
+    /// the corresponding document.
+    pub fn snapshot(&self) -> Snapshot {
+        let store = self.doc();
+        let blocks = &store.blocks;
+        let sv = blocks.get_state_vector();
+        let ds = IdSet::tombstones_from(blocks);
+        Snapshot::new(sv, ds)
+    }
+
+    /// Encodes all changes from current transaction block store up to a given `snapshot`.
+    pub fn encode_state_from_snapshot<E: Encoder>(
+        &self,
+        snapshot: &Snapshot,
+        encoder: &mut E,
+    ) -> crate::Result<()> {
+        self.doc().encode_state_from_snapshot(snapshot, encoder)
+    }
+
+    /// Encodes the difference between remote peer state given its `state_vector` and the state
+    /// of a current local peer.
+    pub fn encode_diff<E: Encoder>(&self, state_vector: &StateVector, encoder: &mut E) {
+        self.doc().encode_diff(state_vector, encoder)
+    }
+
+    pub fn encode_diff_v1(&self, state_vector: &StateVector) -> Vec<u8> {
+        let mut encoder = EncoderV1::new();
+        self.encode_diff(state_vector, &mut encoder);
+        encoder.to_vec()
+    }
+
+    pub fn encode_diff_v2(&self, state_vector: &StateVector) -> Vec<u8> {
+        let mut encoder = EncoderV2::new();
+        self.encode_diff(state_vector, &mut encoder);
+        encoder.to_vec()
+    }
+
+    pub fn encode_state_as_update<E: Encoder>(&self, sv: &StateVector, encoder: &mut E) {
+        let store = self.doc();
+        store.write_blocks_from(sv, encoder);
+        let ds = IdSet::tombstones_from(&store.blocks);
+        ds.encode(encoder);
+    }
+
+    pub fn encode_state_as_update_v1(&self, sv: &StateVector) -> Vec<u8> {
+        let mut encoder = EncoderV1::new();
+        self.encode_state_as_update(sv, &mut encoder);
+        merge_pending_v1(encoder.to_vec(), self.doc())
+    }
+
+    pub fn encode_state_as_update_v2(&self, sv: &StateVector) -> Vec<u8> {
+        let mut encoder = EncoderV2::new();
+        self.encode_state_as_update(sv, &mut encoder);
+        merge_pending_v2(encoder.to_vec(), self.doc())
+    }
+
+    /// Returns an iterator over top level (root) shared types available in current [Doc].
+    pub fn root_refs(&self) -> RootRefs<'_> {
+        let store = self.doc();
+        RootRefs(store.types.iter())
+    }
+
+    /// Returns a collection of globally unique identifiers of sub documents linked within
+    /// the structures of this document store.
+    pub fn subdoc_guids(&self) -> impl Iterator<Item = &crate::Uuid> {
+        let store = self.doc();
+        store.subdoc_guids()
+    }
+
+    /// Returns a collection of sub documents linked within the structures of this document store.
+    pub fn subdocs(&self) -> impl Iterator<Item = &Doc> {
+        let store = self.doc();
+        store.subdocs()
+    }
+
+    pub fn subdoc(&self, guid: &Uuid) -> Option<&Doc> {
+        self.doc().subdoc(guid)
+    }
+
+    #[inline]
+    pub fn node<N: Into<NodeID>>(&self, id: N) -> Option<NodeRef<&Self>> {
+        let ptr = self.doc.node(id.into())?;
+        Some(NodeRef::new(ptr, self))
+    }
+
+    /// If current document has been inserted as a sub-document, returns the guid of its parent
+    /// document.
+    pub fn parent_doc(&self) -> Option<crate::Uuid> {
+        if let Some(item) = self.doc().parent.as_deref() {
+            if let ItemContent::Doc(parent_guid, _) = &item.content {
+                return parent_guid.clone();
+            }
+        }
+        None
+    }
+
+    /// If current document has been inserted as a sub-document, returns its [NodeID].
+    pub fn node_id(&self) -> Option<NodeID> {
+        if let Some(item) = self.doc().parent {
+            Some(NodeID::Nested(item.id))
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` if current document has any pending updates that are not yet
+    /// integrated into the document.
+    pub fn has_missing_updates(&self) -> bool {
+        let store = self.doc();
+        store.pending.is_some() || store.pending_ds.is_some()
+    }
 
     /// Data about insertions performed in the scope of current transaction.
     pub fn insert_set(&self) -> &IdSet {
-        &self.insert_set
+        static EMPTY: OnceLock<IdSet> = OnceLock::new();
+        self.state
+            .as_ref()
+            .map_or_else(|| EMPTY.get_or_init(IdSet::new), |s| &s.insert_set)
     }
 
     /// Data about deletions performed in the scope of current transaction.
     pub fn delete_set(&self) -> &IdSet {
-        &self.delete_set
+        static EMPTY: OnceLock<IdSet> = OnceLock::new();
+        self.state
+            .as_ref()
+            .map_or_else(|| EMPTY.get_or_init(IdSet::new), |s| &s.delete_set)
     }
 
-    /// Describes the set of items that are cleaned up / deleted by ids. It is a subset
-    /// of [Self::delete_set].
-    pub fn cleanups(&self) -> &IdSet {
-        &self.cleanups
+    /// Checks if this transaction inserted or deleted anything.
+    pub fn has_changes(&self) -> bool {
+        if let Some(s) = &self.state {
+            !s.insert_set.is_empty() || !s.delete_set.is_empty()
+        } else {
+            false
+        }
     }
 
-    /// Returns origin of the transaction if any was defined. Read-write transactions can get an
-    /// origin assigned via [Transact::try_transact_mut_with]/[Transact::transact_mut_with] methods.
+    /// Returns `false` if this transaction applies a remote update.
+    pub fn is_local(&self) -> bool {
+        self.state.as_ref().map_or(true, |s| s.local)
+    }
+
+    /// Deletes performed over content which was already deleted, but still rendered by
+    /// a formatter (see [crate::DeltaFormatter]).
+    pub fn attributed_deletes(&self) -> Option<&IdSet> {
+        let state = self.state.as_ref()?;
+        state.attributed_deletes.as_ref()
+    }
+
+    /// Returns origin of the transaction if any was defined.
     pub fn origin(&self) -> Option<&Origin> {
-        self.origin.as_ref()
+        self.state.as_ref().and_then(|s| s.origin.as_ref())
     }
 
-    /// Returns a list of root level types changed in a scope of the current transaction. This
-    /// list is not filled right away, but as a part of [TransactionMut::commit] process.
-    pub fn changed_parent_types(&self) -> &[BranchPtr] {
-        &self.changed_parent_types
+    /// Returns a list of root level types changed in a scope of the current transaction.
+    pub fn changed_parent_types(&self) -> &[NodePtr] {
+        self.state.as_ref().map_or(&[], |s| &s.changed_parent_types)
     }
 
-    #[inline]
-    pub(crate) fn store(&self) -> &Store {
-        &self.store
+    /// Corresponding document's state vector at the moment when current transaction was created.
+    pub fn before_state(&self) -> &StateVector {
+        self.state
+            .as_ref()
+            .expect("transaction state not initialized")
+            .before_state(&self.doc)
     }
 
-    #[inline]
-    pub(crate) fn store_mut(&mut self) -> &mut Store {
-        &mut self.store
+    /// State vector of the transaction after [Transaction::commit] has been called.
+    pub fn after_state(&self) -> &StateVector {
+        self.state
+            .as_ref()
+            .expect("transaction state not initialized")
+            .after_state(&self.doc)
     }
 
-    /// Encodes changes made within the scope of the current transaction using lib0 v1 encoding.
-    ///
-    /// Document updates are idempotent and commutative. Caveats:
-    /// * It doesn't matter in which order document updates are applied.
-    /// * As long as all clients receive the same document updates, all clients
-    ///   end up with the same content.
-    /// * Even if an update contains known information, the unknown information
-    ///   is extracted and integrated into the document structure.
+    /// Checks if item with a given `id` has been added to a block store within this transaction.
+    pub fn has_added(&self, id: &ID) -> bool {
+        match &self.state {
+            None => false,
+            Some(state) => state.insert_set.contains(id),
+        }
+    }
+
+    /// Checks if item with a given `id` has been deleted within this transaction.
+    pub fn has_deleted(&self, id: &ID) -> bool {
+        match &self.state {
+            None => false,
+            Some(state) => state.delete_set.contains(id),
+        }
+    }
+
+    /// Encodes changes made within the scope of the current transaction using lib0 v1 lib0.
     pub fn encode_update_v1(&self) -> Vec<u8> {
         let mut encoder = EncoderV1::new();
         self.encode_update(&mut encoder);
         encoder.to_vec()
     }
 
-    /// Encodes changes made within the scope of the current transaction using lib0 v2 encoding.
-    ///
-    /// Document updates are idempotent and commutative. Caveats:
-    /// * It doesn't matter in which order document updates are applied.
-    /// * As long as all clients receive the same document updates, all clients
-    ///   end up with the same content.
-    /// * Even if an update contains known information, the unknown information
-    ///   is extracted and integrated into the document structure.
+    /// Encodes changes made within the scope of the current transaction using lib0 v2 lib0.
     pub fn encode_update_v2(&self) -> Vec<u8> {
         let mut encoder = EncoderV2::new();
         self.encode_update(&mut encoder);
@@ -668,25 +423,388 @@ impl<'doc> TransactionMut<'doc> {
     }
 
     /// Encodes changes made within the scope of the current transaction.
-    ///
-    /// Document updates are idempotent and commutative. Caveats:
-    /// * It doesn't matter in which order document updates are applied.
-    /// * As long as all clients receive the same document updates, all clients
-    ///   end up with the same content.
-    /// * Even if an update contains known information, the unknown information
-    ///   is extracted and integrated into the document structure.
     pub fn encode_update<E: Encoder>(&self, encoder: &mut E) {
-        let store = self.store();
+        let store = &*self.doc;
         store.write_blocks_from(self.before_state(), encoder);
-        self.delete_set.encode(encoder);
+        self.delete_set().encode(encoder);
     }
 
+    /// Nodes directly modified by this transaction, with their changed keys (`None` = children).
+    pub fn modified(&self) -> impl Iterator<Item = (NodeRef<&Self>, &HashSet<Option<Arc<str>>>)> {
+        let changed = self.state.as_deref().map(|s| s.changed.iter());
+        changed
+            .into_iter()
+            .flatten()
+            .map(move |(&node, keys)| (NodeRef::new(node, self), keys))
+    }
+
+    /// Nodes directly modified by this transaction which are `root` or nested in it, weak links
+    /// included. Unordered.
+    pub fn modified_within<N: Into<NodeID>>(
+        &self,
+        root: N,
+    ) -> impl Iterator<Item = NodeRef<&Self>> {
+        let root = self.doc.node(root.into());
+        let changed = root.and(self.state.as_deref()).map(|s| s.changed.keys());
+        changed.into_iter().flatten().filter_map(move |&node| {
+            let mut found = false;
+            let links = &self.doc.linked_by;
+            for_each_ancestor(links, node, &mut HashSet::new(), &mut |n| {
+                found |= Some(n) == root
+            });
+            found.then(|| NodeRef::new(node, self))
+        })
+    }
+
+    /// Keys changed within a `node`, if it was directly modified by this transaction.
+    fn changed_keys(&self, node: NodeID) -> Option<&HashSet<Option<Arc<str>>>> {
+        let state = self.state.as_deref()?;
+        if state.changed.is_empty() {
+            return None;
+        }
+        state.changed.get(&self.doc.node(node)?)
+    }
+
+    /// Checks if a `node` was modified by this transaction. With `deep` set, modifications of
+    /// nodes nested in it (weak links included) count as well.
+    pub fn is_modified<N: Into<NodeID>>(&self, node: N, deep: bool) -> bool {
+        if !deep {
+            self.changed_keys(node.into()).is_some()
+        } else {
+            let parents = self.changed_parent_types();
+            !parents.is_empty()
+                && self
+                    .doc
+                    .node(node.into())
+                    .is_some_and(|n| parents.contains(&n))
+        }
+    }
+
+    /// Attribute keys of a `node` changed by this transaction.
+    pub fn keys_changed<N: Into<NodeID>>(&self, node: N) -> impl Iterator<Item = &Arc<str>> {
+        self.changed_keys(node.into())
+            .into_iter()
+            .flatten()
+            .flatten()
+    }
+
+    /// Checks if children of a `node` were changed by this transaction.
+    pub fn children_changed<N: Into<NodeID>>(&self, node: N) -> bool {
+        self.changed_keys(node.into())
+            .is_some_and(|keys| keys.contains(&None))
+    }
+
+    /// Changes made to a `node` by this transaction, including nested nodes if `deep` is set.
+    pub fn delta<N: Into<NodeID>>(&self, node: N, deep: bool) -> Delta<Out> {
+        self.delta_fmt(node, deep, &DefaultFormatter)
+    }
+
+    /// Like [Transaction::delta], formatted via custom formatter `f`.
+    pub fn delta_fmt<N: Into<NodeID>, F: DeltaFormatter>(
+        &self,
+        node: N,
+        deep: bool,
+        f: &F,
+    ) -> Delta<Out> {
+        let node = node.into();
+        let (true, Some(state), Some(ptr)) = (
+            self.is_modified(node.clone(), deep),
+            self.state.as_deref(),
+            self.doc.node(node),
+        ) else {
+            return Delta::default();
+        };
+        // cleanup deletes only redundant format markers, which render as no change
+        get_delta(&self.doc, state, ptr, deep, f)
+    }
+}
+
+/// Transmute helper: downgrade a shared reference to a mutable transaction into a read-only view.
+impl<'doc> Transaction<&'doc mut Doc> {
+    /// Returns a read-only view of this mutable transaction.
+    ///
+    /// # Safety
+    /// This uses `transmute` internally. It is safe because:
+    /// - `Transaction<&mut Doc>` and `Transaction<&Doc>` have identical layout (`#[repr(C)]`).
+    /// - A shared reference (`&self`) only permits read access.
+    #[inline(always)]
+    pub fn as_readonly(&self) -> &Transaction<&'doc Doc> {
+        unsafe { std::mem::transmute(self) }
+    }
+}
+
+/// Write methods — available on read-write transactions (see [DocHandle]).
+impl<D: DocHandle + DerefMut> Transaction<D> {
+    /// Splits current transaction onto its document and state, initializing the latter if needed.
+    #[inline]
+    pub(crate) fn split_mut(&mut self) -> (&mut Doc, &mut TransactionState) {
+        (&mut *self.doc, ensure_state(&mut self.state))
+    }
+
+    #[inline]
+    pub fn doc_mut(&mut self) -> &mut Doc {
+        &mut self.doc
+    }
+
+    pub fn subdocs_mut(&mut self) -> &mut Subdocs {
+        ensure_state(&mut self.state).subdocs.get_or_init()
+    }
+
+    pub fn node_mut<N: Into<NodeID>>(&mut self, id: N) -> Option<NodeRef<&mut Self>> {
+        let node = match id.into() {
+            NodeID::Root(name) => self.doc.get_or_create_type(name, TypeRef::Undefined),
+            NodeID::Nested(id) => {
+                let mut item = self.doc.blocks.get_item(&id)?;
+                if item.is_deleted() {
+                    return None;
+                }
+                if let ItemContent::Node(node) = &mut item.content {
+                    NodePtr::from(&*node)
+                } else {
+                    return None;
+                }
+            }
+        };
+        Some(NodeRef::new(node, self))
+    }
+
+    /// Prunes pending updates from the current document and returns them.
+    pub fn prune_pending(&mut self) -> Option<Update> {
+        let mut merge = Vec::with_capacity(2);
+        let store = self.doc_mut();
+        if let Some(pending) = store.pending.take() {
+            merge.push(pending.update);
+        }
+        if let Some(pending_ds) = store.pending_ds.take() {
+            let mut u = Update::new();
+            u.delete_set = pending_ds.clone();
+            merge.push(u);
+        }
+        if merge.is_empty() {
+            None
+        } else {
+            Some(Update::merge_updates(merge))
+        }
+    }
+
+    /// Applies a deserialized [Update] contents into a document owning current transaction. Update
+    /// payload can be generated by methods such as [TransactionMut::encode_diff] or written to
+    /// [Reporter::encoder] by a commit. Updates are allowed to contain
+    /// duplicate blocks (already presen in current document store) - these will be ignored.
+    ///
+    /// # Pending updates
+    ///
+    /// Remote update integration requires that all to-be-integrated blocks must have their direct
+    /// predecessors already in place. Out of order updates from the same peer will be stashed
+    /// internally and their integration will be postponed until missing blocks arrive first.
+    pub fn apply_update(&mut self, update: Update) -> crate::Result<()> {
+        let (doc, state) = self.split_mut();
+        state.apply_update(doc, update)
+    }
+
+    /// Undoes a change described by the ids it inserted and deleted.
+    /// Returns `true` if anything changed.
+    pub fn revert(&mut self, inserts: &IdSet, deletes: &IdSet) -> bool {
+        let (doc, state) = self.split_mut();
+        let unused = UndoStack::default();
+        crate::undo::revert::<()>(doc, state, inserts, deletes, &Scope::Doc, &unused, &unused)
+    }
+
+    /// Perform garbage collection of deleted blocks, even if a document was created with `skip_gc`
+    /// option.
+    ///
+    /// If `delete_set` is provided, it will be used to limit the scope of garbage collection
+    /// to only those blocks that are present in the delete set. If `delete_set` is `None`, all
+    /// deleted blocks will be considered for garbage collection.
+    pub fn gc(&mut self, delete_set: Option<&IdSet>) {
+        let (doc, state) = self.split_mut();
+        GCCollector::collect_all(doc, state, delete_set);
+    }
+
+    /// Commits current transaction. This step involves cleaning up and optimizing changes performed
+    /// during lifetime of a transaction. Such changes include squashing delete sets data,
+    /// squashing blocks that have been appended one after another to preserve memory and reporting
+    /// the outcome.
+    ///
+    /// This step is performed automatically when a transaction is about to be dropped (its life
+    /// scope comes to an end). Outcome of the commit is passed to a `reporter`. Commit consumes
+    /// the transaction, so it cannot be committed twice.
+    pub fn commit<R: Reporter>(mut self, reporter: &mut R) {
+        // commit runs on a `TransactionMut` view of this transaction. Its state is cleared
+        // by commit, so neither the view nor `self` commits again when dropped.
+        let mut view = Transaction {
+            doc: &mut *self.doc,
+            state: self.state.take(),
+        };
+        view.commit_view(reporter);
+    }
+}
+
+/// Commit path of read-write transactions. Committed transaction is represented as
+/// `Transaction<&mut Doc>` view.
+impl<'doc> Transaction<&'doc mut Doc> {
+    fn commit_view<R: Reporter>(&mut self, reporter: &mut R) {
+        let state = match self.state.as_mut() {
+            None => return,
+            Some(state) if state.committed => return,
+            Some(state) => state,
+        };
+        state.committed = true;
+
+        if !state.changed.is_empty() {
+            Self::collect_changes(state, &self.doc);
+        }
+
+        if state.needs_cleanup && self.doc.options.cleanup_formatting {
+            let state = self.state.as_deref_mut().unwrap();
+            state.cleanup_fmt(self.doc);
+        }
+
+        // report the transaction before GC, while its deleted content still renders
+        {
+            let tx = self.as_readonly();
+            reporter.fill(tx);
+            reporter.committing(tx);
+        }
+
+        // 5. try GC delete set
+        if !self.doc.options.skip_gc {
+            let state = self.state.as_deref_mut().unwrap();
+            GCCollector::collect(self.doc, state);
+        }
+
+        {
+            let state = self.state.as_mut().unwrap();
+
+            // 6. try merge delete set
+            state.delete_set.try_squash_with(self.doc);
+
+            // 7. on all affected store.clients props, try to merge
+            for (client, ids) in state.insert_set.iter() {
+                if let Some(first_clock) = ids.clock_start() {
+                    let blocks =
+                        unsafe { self.doc.blocks.get_client_mut(client).unwrap_unchecked() };
+                    // we iterate from right to left so we can safely remove entries
+                    let first_change_pos =
+                        blocks.find_index(first_clock).unwrap_or_default().max(1);
+                    let mut i = blocks.len() - 1;
+                    while i >= first_change_pos {
+                        i = i.saturating_sub(1 + blocks.squash_left(i));
+                    }
+                }
+            }
+
+            // 8. get merge_structs and try to merge to left
+            for id in state.merge_blocks.iter() {
+                if let Some(blocks) = self.doc.blocks.get_client_mut(&id.client) {
+                    if let Some(replaced_pos) = blocks.find_index(id.clock) {
+                        if replaced_pos + 1 < blocks.len() {
+                            blocks.squash_left(replaced_pos + 1);
+                        } else if replaced_pos > 0 {
+                            blocks.squash_left(replaced_pos);
+                        }
+                    }
+                }
+            }
+        }
+
+        reporter.encode(self.as_readonly());
+
+        // 10. add and remove subdocs
+        if let Some(subdocs) = self.state.as_mut().unwrap().subdocs.take() {
+            self.handle_subdoc_events(subdocs);
+        }
+
+        reporter.committed(self.as_readonly());
+        self.state = None;
+    }
+
+    /// Fills `changed_parent_types` with every changed node and its ancestors.
+    fn collect_changes(state: &mut TransactionState, doc: &Doc) {
+        let mut visited = HashSet::new();
+        for &node in state.changed.keys() {
+            state.needs_cleanup |= node.has_formatting && !state.local;
+            visited.clear();
+            for_each_ancestor(&doc.linked_by, node, &mut visited, &mut |n| {
+                state.changed_parent_types.push(n)
+            });
+        }
+    }
+
+    fn handle_subdoc_events(&mut self, subdocs: Box<Subdocs>) {
+        let client_id = self.doc.options.client_id;
+        let collection_id = self.doc.options.collection_id.clone();
+        for guid in subdocs.added.iter() {
+            if let Some(subdoc) = self.doc.subdocs.get_mut(guid) {
+                subdoc.options.client_id = client_id;
+                if subdoc.options.collection_id.is_none() {
+                    subdoc.options.collection_id = collection_id.clone();
+                }
+            }
+        }
+        let replaced: HashSet<_> = subdocs
+            .removed
+            .intersection(&subdocs.added)
+            .cloned()
+            .collect();
+
+        for guid in subdocs.removed.iter() {
+            if !replaced.contains(guid) {
+                self.doc.subdocs.remove(guid);
+            }
+        }
+
+        let removed = subdocs.removed;
+
+        for guid in removed.iter() {
+            if replaced.contains(guid) {
+                continue;
+            }
+            if let Some(mut subdoc) = self.doc.subdocs.remove(guid) {
+                subdoc.destroy(Some(self));
+            }
+        }
+    }
+}
+
+/// Calls `f` with `node` and its ancestors, following weak links to their holders.
+/// `visited` dedups link holders.
+pub(crate) fn for_each_ancestor(
+    links: &HashMap<ItemPtr, HashSet<NodePtr>>,
+    node: NodePtr,
+    visited: &mut HashSet<NodePtr>,
+    f: &mut impl FnMut(NodePtr),
+) {
+    let mut current = node;
+    loop {
+        f(current);
+        let Some(item) = current.item else { break };
+
+        #[cfg(feature = "weak")]
+        if item.info.is_linked() {
+            if let Some(linked_by) = links.get(&item) {
+                for &link in linked_by.iter() {
+                    if visited.insert(link) {
+                        for_each_ancestor(links, link, visited, f);
+                    }
+                }
+            }
+        }
+
+        match item.parent {
+            TypePtr::Node(parent) => current = parent,
+            _ => break,
+        }
+    }
+}
+
+impl TransactionState {
     /// Applies given `id_set` onto current transaction to run multi-range deletion.
     /// Returns a remaining of original ID set, that couldn't be applied.
-    pub(crate) fn apply_delete(&mut self, ds: &IdSet) -> Option<IdSet> {
+    pub(crate) fn apply_delete(&mut self, doc: &mut Doc, ds: &IdSet) -> Option<IdSet> {
         let mut unapplied = IdSet::new();
         for (client, ranges) in ds.iter() {
-            if let Some(mut blocks) = self.store.blocks.get_client_mut(client) {
+            if let Some(mut blocks) = doc.blocks.get_client_mut(client) {
                 let state = blocks.clock();
 
                 for range in ranges.iter() {
@@ -705,15 +823,13 @@ impl<'doc> TransactionMut<'doc> {
                             // split the first item if necessary
                             if !block.is_deleted() && block.clock_start() < clock {
                                 if let Some(item) = block.as_item() {
-                                    if let Some(split) = self
-                                        .store
-                                        .blocks
-                                        .split_block_inner(item, clock - item.id.clock)
+                                    if let Some(split) =
+                                        doc.blocks.split_block_inner(item, clock - item.id.clock)
                                     {
                                         index += 1;
                                         self.merge_blocks.push(*split.id());
                                     }
-                                    blocks = self.store.blocks.get_client_mut(client).unwrap();
+                                    blocks = doc.blocks.get_client_mut(client).unwrap();
                                 }
                             }
 
@@ -725,28 +841,23 @@ impl<'doc> TransactionMut<'doc> {
                                     if !block.is_deleted() {
                                         if let Some(item) = block.as_item() {
                                             if item.id.clock + item.len() > clock_end {
-                                                if let Some(split) =
-                                                    self.store.blocks.split_block_inner(
-                                                        item,
-                                                        clock_end - item.id.clock,
-                                                    )
-                                                {
+                                                if let Some(split) = doc.blocks.split_block_inner(
+                                                    item,
+                                                    clock_end - item.id.clock,
+                                                ) {
                                                     if item.info.is_linked() {
                                                         if let Some(links) =
-                                                            self.store.linked_by.get(&item).cloned()
+                                                            doc.linked_by.get(&item).cloned()
                                                         {
-                                                            self.store
-                                                                .linked_by
-                                                                .insert(split, links);
+                                                            doc.linked_by.insert(split, links);
                                                         }
                                                     }
 
                                                     self.merge_blocks.push(*split.id());
                                                 }
                                             }
-                                            self.delete(item);
-                                            blocks =
-                                                self.store.blocks.get_client_mut(client).unwrap();
+                                            self.delete(doc, item);
+                                            blocks = doc.blocks.get_client_mut(client).unwrap();
                                             // just to make the borrow checker happy
                                         } else {
                                             // is a Skip - add range to unappliedDS
@@ -779,47 +890,44 @@ impl<'doc> TransactionMut<'doc> {
             Some(unapplied)
         }
     }
-
     /// Delete item under given pointer.
     /// Returns true if block was successfully deleted, false if it was already deleted in the past.
-    pub(crate) fn delete(&mut self, mut item: ItemPtr) -> bool {
+    pub(crate) fn delete(&mut self, doc: &mut Doc, mut item: ItemPtr) -> bool {
         let mut recurse = Vec::new();
         let mut result = false;
 
-        let ptr = item.clone();
-        let store = self.store.deref();
         if !item.is_deleted() {
             if item.parent_sub.is_none() && item.is_countable() {
-                if let TypePtr::Branch(mut parent) = item.parent {
+                if let TypePtr::Node(mut parent) = item.parent {
                     parent.block_len -= item.len();
-                    parent.content_len -= item.content_len(store.offset_kind);
+                    parent.content_len -= item.content_len(doc.options.offset_kind);
                 }
             }
 
             item.mark_as_deleted();
             self.delete_set.insert(item.id.clone(), item.len());
-            if let Some(parent) = item.parent.as_branch() {
-                self.add_changed_type(*parent, item.parent_sub.clone());
+            if let Some(parent) = item.parent.as_node() {
+                self.add_changed_type(doc, *parent, item.parent_sub.clone());
             } else {
                 // parent has been GC'ed
             }
 
             match &mut item.content {
-                ItemContent::Doc(_, doc) => {
+                ItemContent::Doc(_, opts) => {
                     let subdocs = self.subdocs.get_or_init();
-                    let addr = doc.addr();
-                    if subdocs.added.remove(&addr).is_none() {
-                        subdocs.removed.insert(addr, doc.clone());
+                    let guid = opts.guid.clone();
+                    if !subdocs.added.remove(&guid) {
+                        subdocs.removed.insert(guid);
                     }
                 }
-                ItemContent::Type(inner) => {
-                    let branch_ptr = BranchPtr::from(inner);
+                ItemContent::Node(inner) => {
+                    let branch_ptr = NodePtr::from(inner);
                     #[cfg(feature = "weak")]
-                    if let crate::types::TypeRef::WeakLink(source) = &branch_ptr.type_ref {
-                        source.unlink_all(self, branch_ptr);
+                    if let TypeRef::WeakLink(source) = &branch_ptr.type_ref {
+                        source.unlink_all(doc, self, branch_ptr);
                     }
                     let mut ptr = branch_ptr.start;
-                    self.changed.remove(&TypePtr::Branch(branch_ptr));
+                    self.changed.remove(&branch_ptr);
 
                     while let Some(item) = ptr.as_deref() {
                         if !item.is_deleted() {
@@ -837,9 +945,9 @@ impl<'doc> TransactionMut<'doc> {
             }
             if item.info.is_linked() {
                 // notify links that current element has been removed
-                if let Some(linked_by) = self.store.linked_by.remove(&item) {
+                if let Some(linked_by) = doc.linked_by.remove(&item) {
                     for link in linked_by {
-                        self.add_changed_type(link, item.parent_sub.clone());
+                        self.add_changed_type(doc, link, item.parent_sub.clone());
                     }
                 }
             }
@@ -848,7 +956,7 @@ impl<'doc> TransactionMut<'doc> {
 
         for &ptr in recurse.iter() {
             let id = *ptr.id();
-            if !self.delete(ptr) {
+            if !self.delete(doc, ptr) {
                 // Whis will be gc'd later and we want to merge it if possible
                 // We try to merge all deleted items after each transaction,
                 // but we have no knowledge about that this needs to be merged
@@ -859,10 +967,9 @@ impl<'doc> TransactionMut<'doc> {
 
         result
     }
-
     /// Applies a deserialized [Update] contents into a document owning current transaction. Update
-    /// payload can be generated by methods such as [TransactionMut::encode_diff] or passed to
-    /// [Doc::observe_update_v1]/[Doc::observe_update_v2] callbacks. Updates are allowed to contain
+    /// payload can be generated by methods such as [TransactionMut::encode_diff] or written to
+    /// [Reporter::encoder] by a commit. Updates are allowed to contain
     /// duplicate blocks (already presen in current document store) - these will be ignored.
     ///
     /// # Pending updates
@@ -870,30 +977,33 @@ impl<'doc> TransactionMut<'doc> {
     /// Remote update integration requires that all to-be-integrated blocks must have their direct
     /// predecessors already in place. Out of order updates from the same peer will be stashed
     /// internally and their integration will be postponed until missing blocks arrive first.
-    pub fn apply_update(&mut self, mut update: Update) -> Result<(), UpdateError> {
+    pub(crate) fn apply_update(&mut self, doc: &mut Doc, mut update: Update) -> crate::Result<()> {
         // force that transaction.local is set to non-local
         self.local = false;
-        let store = self.store_mut();
 
         // 1. Trim the incoming update with the blocks that we already have
-        let known_state = store.blocks.known_state(&update.blocks);
+        let known_state = doc.blocks.known_state(&update.blocks);
         update.blocks.exclude(&known_state);
 
+        // we need to check early since update clients are consumed during `update.integrate`
+        let mut retry = match &doc.pending {
+            Some(pending) => pending
+                .missing
+                .iter()
+                .any(|(client, _)| update.blocks.clients.contains_key(client)),
+            None => false,
+        };
+
         // 2. Integrate incoming update
-        let (remaining, remaining_ds) = update.integrate(self)?;
+        let (remaining, remaining_ds) = update.integrate(doc, self)?;
 
         // 3. Check if we have pending updates to integrate
-        let mut retry = false;
         {
-            let store = self.store_mut();
+            let store = &mut *doc;
             store.pending = if let Some(mut pending) = store.pending.take() {
-                // check if we can apply something: a client the pending update waits for has
-                // been integrated now (one with unapplicable blocks is gone from `update.blocks`),
-                // or its clock moved past the recorded one
+                // check if we can apply something
                 for (client, &clock) in pending.missing.iter() {
-                    if update.blocks.clients.contains_key(client)
-                        || clock < store.blocks.get_clock(client)
-                    {
+                    if clock < store.blocks.get_clock(client) {
                         retry = true;
                         break;
                     }
@@ -913,8 +1023,8 @@ impl<'doc> TransactionMut<'doc> {
         }
 
         // 4. Check if we have pending delete set to apply
-        if let Some(pending_ds) = self.store_mut().pending_ds.take() {
-            let ds2 = self.apply_delete(&pending_ds);
+        if let Some(pending_ds) = doc.pending_ds.take() {
+            let ds2 = self.apply_delete(doc, &pending_ds);
             let ds = match (remaining_ds, ds2) {
                 (Some(mut a), Some(b)) => {
                     a.delete_set.merge_with(b);
@@ -924,279 +1034,98 @@ impl<'doc> TransactionMut<'doc> {
                 (_, Some(x)) => Some(x),
                 _ => None,
             };
-            self.store_mut().pending_ds = ds;
+            doc.pending_ds = ds;
         } else {
-            self.store_mut().pending_ds = remaining_ds.map(|update| update.delete_set);
+            doc.pending_ds = remaining_ds.map(|update| update.delete_set);
         }
 
         // 5. check if we should reapply pending data
         if retry {
-            let store = self.store_mut();
-            if let Some(pending) = store.pending.take() {
-                let ds = store.pending_ds.take().unwrap_or_default();
+            if let Some(pending) = doc.pending.take() {
+                let ds = doc.pending_ds.take().unwrap_or_default();
                 let mut ds_update = Update::new();
                 ds_update.delete_set = ds;
-                self.apply_update(pending.update)?;
-                self.apply_update(ds_update)?;
+                self.apply_update(doc, pending.update)?;
+                self.apply_update(doc, ds_update)?;
             }
         }
 
         Ok(())
     }
-
-    pub(crate) fn create_item<T: Prelim>(
+    pub(crate) fn create_map_item(
         &mut self,
-        pos: &ItemPosition,
-        value: T,
-        parent_sub: Option<Arc<str>>,
+        doc: &mut Doc,
+        parent: NodePtr,
+        key: Arc<str>,
+        value: In,
     ) -> Option<ItemPtr> {
-        let (left, right, origin, id) = {
-            let store = self.store_mut();
-            let left = pos.left;
-            let right = pos.right;
-            let origin = if let Some(item) = pos.left.as_deref() {
-                Some(item.last_id())
-            } else {
-                None
-            };
-            let client_id = store.client_id;
-            let id = ID::new(client_id, store.get_local_state());
-
-            (left, right, origin, id)
+        let left = parent.map.get(&key).copied();
+        let mut delta = None;
+        let mut subdoc = None;
+        let mut slot = None;
+        let mut content = match value {
+            In::Any(value) => ItemContent::Any(vec![value]),
+            In::Node(node, id) => {
+                let (inner, remainder) = Node::from_delta(*node);
+                delta = remainder;
+                slot = id;
+                ItemContent::Node(inner)
+            }
+            In::Doc(doc) => {
+                let options = doc.options.clone();
+                subdoc = Some(doc);
+                ItemContent::Doc(None, options)
+            }
         };
-        let (mut content, remainder) = value.into_content(self);
-        let inner_ref = if let ItemContent::Type(inner_ref) = &mut content {
-            Some(BranchPtr::from(inner_ref))
+        let inner_ref = if let ItemContent::Node(inner_ref) = &mut content {
+            Some(NodePtr::from(inner_ref))
         } else {
             None
         };
-        let mut block = Item::new(
+        let id = ID::new(doc.client_id(), doc.get_local_state());
+        let origin = left.as_ref().map(|i| i.last_id());
+        let block = Item::new(
             id,
             left,
             origin,
-            right,
-            right.map(|r| r.id().clone()),
-            pos.parent.clone(),
-            parent_sub,
+            None,
+            None,
+            TypePtr::Node(parent),
+            Some(key),
             content,
         )?;
-        let block_ptr = self.integrate_item(block, 0);
+        let block_ptr = self.integrate_item(doc, block, 0);
+        if let (Some(item), Some(subdoc)) = (block_ptr, subdoc) {
+            doc.attach_subdoc(item, subdoc);
+        }
+        if let (Some(item), Some(slot)) = (block_ptr, slot) {
+            *slot = item.id;
+        }
 
-        if let Some(remainder) = remainder {
-            remainder.integrate(self, inner_ref.unwrap().into())
+        if let Some(remainder) = delta {
+            crate::node_ref::apply_delta(
+                doc,
+                self,
+                inner_ref.unwrap(),
+                remainder,
+                &crate::DefaultFormatter,
+                &mut crate::Delta::new(),
+            );
         }
 
         block_ptr
     }
+}
 
-    fn call_type_observers(
-        changed_parent_types: &mut Vec<BranchPtr>,
-        all_links: &HashMap<ItemPtr, HashSet<BranchPtr>>,
-        branch: BranchPtr,
-        changed_parents: &mut HashMap<BranchPtr, Vec<usize>>,
-        event_cache: &Vec<Event>,
-        visited: &mut HashSet<BranchPtr>,
-    ) {
-        let mut current = branch;
-        loop {
-            changed_parent_types.push(current);
-            if current.deep_observers.has_subscribers() {
-                let entries = changed_parents.entry(current).or_default();
-                entries.push(event_cache.len() - 1);
-            }
-
-            if let Some(item) = current.item {
-                if item.info.is_linked() {
-                    if let Some(linked_by) = all_links.get(&item) {
-                        for &link in linked_by.iter() {
-                            if visited.insert(link) {
-                                Self::call_type_observers(
-                                    changed_parent_types,
-                                    all_links,
-                                    link,
-                                    changed_parents,
-                                    event_cache,
-                                    visited,
-                                )
-                            }
-                        }
-                    }
-                }
-                if let TypePtr::Branch(parent) = item.parent {
-                    current = parent;
-                    continue;
-                }
-            }
-
-            break;
-        }
-    }
-
-    fn call_observers(&mut self) {
-        let mut changed_parents: HashMap<BranchPtr, Vec<usize>> = HashMap::new();
-        let mut event_cache = Vec::new();
-
-        for (ptr, subs) in self.changed.iter() {
-            if let TypePtr::Branch(branch) = ptr {
-                if branch.has_formatting && !self.local {
-                    self.needs_cleanup = true;
-                }
-                let mut branch = *branch;
-                if let Some(e) = branch.trigger(self, subs.clone()) {
-                    event_cache.push(e);
-                    Self::call_type_observers(
-                        &mut self.changed_parent_types,
-                        &self.store.linked_by,
-                        branch,
-                        &mut changed_parents,
-                        &event_cache,
-                        &mut HashSet::default(),
-                    );
-                }
-            }
-        }
-
-        // deep observe events
-        for (&branch, events) in changed_parents.iter() {
-            // sort events by path length so that top-level events are fired first.
-            let mut unsorted: Vec<&Event> = Vec::with_capacity(events.len());
-
-            for &i in events.iter() {
-                let e = &mut event_cache[i];
-                e.set_current_target(branch);
-            }
-
-            for &i in events.iter() {
-                unsorted.push(&event_cache[i]);
-            }
-
-            // We don't need to check for events.length
-            // because we know it has at least one element
-            let events = Events::new(&mut unsorted);
-            let mut branch = branch;
-            branch.trigger_deep(self, &events);
-        }
-    }
-
-    /// Commits current transaction. This step involves cleaning up and optimizing changes performed
-    /// during lifetime of a transaction. Such changes include squashing delete sets data,
-    /// squashing blocks that have been appended one after another to preserve memory and triggering
-    /// events.
-    ///
-    /// This step is performed automatically when a transaction is about to be dropped (its life
-    /// scope comes to an end).
-    pub fn commit(&mut self) {
-        if self.committed {
-            return;
-        }
-        self.committed = true;
-
-        // 2. emit 'beforeObserverCalls'
-        if let Some(mut events) = self.store.events.take() {
-            events.emit_before_observer_calls(self);
-            self.store.events = Some(events);
-        }
-        // 3. for each change observed by the transaction call type observers
-        if !self.changed.is_empty() {
-            self.call_observers();
-        }
-
-        if self.needs_cleanup && self.store.cleanup_formatting {
-            self.cleanup_fmt();
-        }
-
-        // 4. emit 'afterTransaction'
-        if let Some(mut events) = self.store.events.take() {
-            events.emit_after_transaction(self);
-            self.store.events = Some(events);
-        }
-
-        // 5. try GC delete set
-        if !self.store.skip_gc {
-            GCCollector::collect(self);
-        }
-
-        // 6. try merge delete set
-        self.delete_set.try_squash_with(&mut self.store);
-
-        // 7. on all affected store.clients props, try to merge
-        for (client, ids) in self.insert_set.iter() {
-            if let Some(first_clock) = ids.clock_start() {
-                let blocks = unsafe { self.store.blocks.get_client_mut(client).unwrap_unchecked() };
-                // we iterate from right to left so we can safely remove entries
-                let first_change_pos = blocks.find_index(first_clock).unwrap_or_default().max(1);
-                let mut i = blocks.len() - 1;
-                while i >= first_change_pos {
-                    i = i.saturating_sub(1 + blocks.squash_left(i));
-                }
-            }
-        }
-
-        // 8. get merge_structs and try to merge to left
-        for id in self.merge_blocks.iter() {
-            if let Some(blocks) = self.store.blocks.get_client_mut(&id.client) {
-                if let Some(replaced_pos) = blocks.find_index(id.clock) {
-                    if replaced_pos + 1 < blocks.len() {
-                        blocks.squash_left(replaced_pos + 1);
-                    } else if replaced_pos > 0 {
-                        blocks.squash_left(replaced_pos);
-                    }
-                }
-            }
-        }
-
-        // 9. emit 'afterTransactionCleanup', 'update', 'updateV2'
-        if let Some(mut events) = self.store.events.take() {
-            events.emit_transaction_cleanup(self);
-            events.emit_update_v1(self);
-            events.emit_update_v2(self);
-            self.store.events = Some(events);
-        }
-
-        // 10. add and remove subdocs
-        if let Some(mut subdocs) = self.subdocs.take() {
-            let client_id = self.store.client_id;
-            for (guid, subdoc) in subdocs.added.iter_mut() {
-                let mut txn = subdoc.transact_mut();
-                txn.store.client_id = client_id;
-                txn.doc
-                    .store()
-                    .set_subdoc_data(client_id, self.doc.collection_id());
-                self.store.subdocs.insert(guid.clone(), subdoc.clone());
-            }
-            for guid in subdocs.removed.keys() {
-                self.store.subdocs.remove(guid);
-            }
-
-            let mut removed = if let Some(mut events) = self.store.events.take() {
-                let removed = if events.subdocs_events.has_subscribers() {
-                    let e = SubdocsEvent::new(subdocs);
-                    events.subdocs_events.trigger(|cb| cb(self, &e));
-                    e.removed
-                } else {
-                    subdocs.removed
-                };
-                self.store.events = Some(events);
-                removed
-            } else {
-                subdocs.removed
-            };
-
-            for (_, subdoc) in removed.iter_mut() {
-                subdoc.destroy(Some(self));
-            }
-        }
-    }
-
-    fn cleanup_fmt(&mut self) {
+impl TransactionState {
+    fn cleanup_fmt(&mut self, doc: &mut Doc) {
         let mut needs_cleanup = HashSet::new();
-
         // check if another formatting item was inserted
-        for item in self.insert_set.iter_blocks(&self.store.blocks) {
+        for item in self.insert_set.iter_blocks(&doc.blocks) {
             if let Some(item) = item.as_item() {
                 if !item.is_deleted() {
                     if let ItemContent::Format(_, _) = &item.content {
-                        needs_cleanup.insert(*item.parent.as_branch().unwrap());
+                        needs_cleanup.insert(*item.parent.as_node().unwrap());
                     }
                 }
             }
@@ -1205,10 +1134,10 @@ impl<'doc> TransactionMut<'doc> {
         // cleanup in a new transaction
         let cleanup = self
             .delete_set
-            .iter_blocks(&self.store.blocks)
+            .iter_blocks(&doc.blocks)
             .filter_map(|slice| {
                 let item = slice.as_item()?;
-                let parent = item.parent.as_branch()?;
+                let parent = item.parent.as_node()?;
                 if parent.has_formatting && !needs_cleanup.contains(&parent) {
                     if let ItemContent::Format(_, _) = &item.content {
                         needs_cleanup.insert(*parent);
@@ -1223,18 +1152,17 @@ impl<'doc> TransactionMut<'doc> {
             // If no formatting attribute was inserted or deleted, we can make due with contextless
             // formatting cleanups.
             // Contextless: it is not necessary to compute currentAttributes for the affected position.
-            self.cleanup_fmt_gap_contextless(item);
+            self.cleanup_fmt_gap_contextless(doc, item);
         }
 
         // If a formatting item was inserted, we simply clean the whole type.
         // We need to compute currentAttributes for the current position anyway.
         for text_ref in needs_cleanup {
-            self.cleanup_text_fmt(text_ref);
+            self.cleanup_text_fmt(doc, text_ref);
         }
     }
-
-    fn cleanup_text_fmt(&mut self, text_ref: BranchPtr) -> usize {
-        if !self.store.cleanup_formatting {
+    fn cleanup_text_fmt(&mut self, doc: &mut Doc, text_ref: NodePtr) -> usize {
+        if !doc.options.cleanup_formatting {
             return 0;
         }
         let mut res = 0;
@@ -1252,7 +1180,8 @@ impl<'doc> TransactionMut<'doc> {
                         current_attrs.insert(key.clone(), value.clone());
                     }
                     _ => {
-                        res += self.cleanup_fmt_gap(start, end, &start_attrs, &mut current_attrs);
+                        res +=
+                            self.cleanup_fmt_gap(doc, start, end, &start_attrs, &mut current_attrs);
                         start_attrs = current_attrs.clone();
                         start = end;
                     }
@@ -1262,8 +1191,7 @@ impl<'doc> TransactionMut<'doc> {
         }
         res
     }
-
-    fn cleanup_fmt_gap_contextless(&mut self, mut item: ItemPtr) {
+    fn cleanup_fmt_gap_contextless(&mut self, doc: &mut Doc, mut item: ItemPtr) {
         // iterate until item.right is null or content
         while let Some(right) = item.right {
             if !right.is_deleted() && right.is_countable() {
@@ -1281,7 +1209,7 @@ impl<'doc> TransactionMut<'doc> {
             if let ItemContent::Format(key, _) = &item.content {
                 if !item.is_deleted() {
                     if !attrs.insert(key.clone()) {
-                        self.delete(item);
+                        self.delete(doc, item);
                         self.cleanups.insert(item.id, item.len);
                     }
                 }
@@ -1289,15 +1217,15 @@ impl<'doc> TransactionMut<'doc> {
             itemo = item.left;
         }
     }
-
     fn cleanup_fmt_gap(
         &mut self,
+        doc: &mut Doc,
         mut start: Option<ItemPtr>,
         curr: Option<ItemPtr>,
         start_attrs: &HashMap<Arc<str>, Box<Any>>,
         curr_attrs: &mut HashMap<Arc<str>, Box<Any>>,
     ) -> usize {
-        if !self.store.cleanup_formatting {
+        if !doc.options.cleanup_formatting {
             return 0;
         }
         let mut end = start;
@@ -1328,7 +1256,7 @@ impl<'doc> TransactionMut<'doc> {
                     let start_attr_value = start_attrs.get(key).map_or(&Any::Null, |a| &**a);
                     if end_fmts.get(key) != Some(&startp) || start_attr_value == value {
                         // Either this format is overwritten or it is not necessary because the attribute already existed.
-                        self.delete(startp);
+                        self.delete(doc, startp);
                         self.cleanups.insert(startp.id, startp.len);
                         cleanups += 1;
 
@@ -1357,70 +1285,25 @@ impl<'doc> TransactionMut<'doc> {
 
         cleanups
     }
-
-    /// Perform garbage collection of deleted blocks, even if a document was created with `skip_gc`
-    /// option.
-    ///
-    /// If `delete_set` is provided, it will be used to limit the scope of garbage collection
-    /// to only those blocks that are present in the delete set. If `delete_set` is `None`, all
-    /// deleted blocks will be considered for garbage collection.
-    pub fn gc(&mut self, delete_set: Option<&IdSet>) {
-        GCCollector::collect_all(self, delete_set);
-    }
-
-    pub(crate) fn add_changed_type(&mut self, parent: BranchPtr, parent_sub: Option<Arc<str>>) {
+    pub(crate) fn add_changed_type(
+        &mut self,
+        _doc: &Doc,
+        parent: NodePtr,
+        parent_sub: Option<Arc<str>>,
+    ) {
         let trigger = if let Some(ptr) = parent.item {
-            !self.has_added(ptr.id()) && !ptr.is_deleted()
+            !self.insert_set.contains(ptr.id()) && !ptr.is_deleted()
         } else {
             true
         };
         if trigger {
-            let e = self.changed.entry(parent.into()).or_default();
+            let e = self.changed.entry(parent).or_default();
             e.insert(parent_sub.clone());
         }
     }
-
-    /// Checks if item with a given `id` has been added to a block store within this transaction.
-    pub(crate) fn has_added(&self, id: &ID) -> bool {
-        self.insert_set.contains(id)
-    }
-
-    /// Checks if item with a given `id` has been deleted within this transaction.
-    pub(crate) fn has_deleted(&self, id: &ID) -> bool {
-        self.delete_set.contains(id)
-    }
-
-    pub(crate) fn split_by_snapshot(&mut self, snapshot: &Snapshot) {
-        let mut merge_blocks: Vec<ID> = Vec::new();
-        let blocks = &mut self.store.blocks;
-        for (&client, &clock) in snapshot.state_map.iter() {
-            if let Some(ptr) = blocks.get_item(&ID::new(client, clock)) {
-                let ptr_clock = ptr.id.clock;
-                if ptr_clock < clock {
-                    if let Some(right) = blocks.split_block_inner(ptr, clock - ptr_clock) {
-                        merge_blocks.push(*right.id());
-                    }
-                }
-            }
-        }
-
-        self.merge_blocks.append(&mut merge_blocks);
-        let mut deleted = snapshot.delete_set.blocks();
-        while let Some(slice) = deleted.next(self) {
-            if let BlockSlice::Item(slice) = slice {
-                //TODO: we technically don't need to physically split underlying item in two
-                // if we were to use block slices all the way down.
-
-                // split the blocks by delete set
-                let ptr = self.store.materialize(slice);
-                self.merge_blocks.push(ptr.id);
-            }
-        }
-    }
-
     #[cfg(feature = "weak")]
-    pub(crate) fn unlink(&mut self, mut source: ItemPtr, link: BranchPtr) {
-        let all_links = &mut self.store.linked_by;
+    pub(crate) fn unlink(&mut self, doc: &mut Doc, mut source: ItemPtr, link: NodePtr) {
+        let all_links = &mut doc.linked_by;
         let prune = if let Some(linked_by) = all_links.get_mut(&source) {
             linked_by.remove(&link) && linked_by.is_empty()
         } else {
@@ -1436,64 +1319,40 @@ impl<'doc> TransactionMut<'doc> {
             }
         }
     }
+}
 
-    define_doc_observer!(
-        /// Subscribe callback function for any changes performed within transaction scope. These
-        /// changes are encoded using lib0 v1 encoding and can be decoded using [Update::decode_v1]
-        /// if necessary or passed to remote peers right away. This callback is triggered on
-        /// function commit.
-        observe_update_v1, unobserve_update_v1,
-        update_v1_events, FnMut(&TransactionMut, &UpdateEvent)
-    );
+impl<D: DocHandle> Drop for Transaction<D> {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(state) = self.state.as_deref()
+            && !state.committed
+            && !std::thread::panicking()
+        // drop during panics should not trigger commit
+        {
+            self.commit_internal();
+        }
+    }
+}
 
-    define_doc_observer!(
-        /// Subscribe callback function for any changes performed within transaction scope. These
-        /// changes are encoded using lib0 v2 encoding and can be decoded using [Update::decode_v2]
-        /// if necessary or passed to remote peers right away. This callback is triggered on
-        /// function commit.
-        observe_update_v2, unobserve_update_v2,
-        update_v2_events, FnMut(&TransactionMut, &UpdateEvent)
-    );
-
-    define_doc_observer!(
-        /// Subscribe callback function to updates on the `Doc`. The callback will receive state
-        /// updates and deletions when a document transaction is committed.
-        observe_transaction_cleanup, unobserve_transaction_cleanup,
-        transaction_cleanup_events, FnMut(&TransactionMut, &TransactionCleanupEvent)
-    );
-
-    define_doc_observer!(
-        observe_after_transaction,
-        unobserve_after_transaction,
-        after_transaction_events,
-        FnMut(&mut TransactionMut)
-    );
-
-    define_doc_observer!(
-        /// Subscribe a callback that fires after the transaction body completes but before
-        /// type-level observers are triggered. This is used by attribution managers to update
-        /// their internal state before any observer reads attribution data.
-        observe_before_observer_calls, unobserve_before_observer_calls,
-        before_observer_calls_events, FnMut(&TransactionMut)
-    );
-
-    define_doc_observer!(
-        /// Subscribe callback function, that will be called whenever a subdocuments inserted in
-        /// this [Doc] will request a load.
-        observe_subdocs, unobserve_subdocs,
-        subdocs_events, FnMut(&TransactionMut, &SubdocsEvent)
-    );
-
-    define_doc_observer!(
-        /// Subscribe callback function, that will be called whenever a [Doc::destroy] has been
-        /// called.
-        observe_destroy, unobserve_destroy,
-        destroy_events, FnMut(&TransactionMut, &Doc)
-    );
+impl<D: DocHandle> Transaction<D> {
+    /// Kept out of line, so that dropping a transaction without pending changes stays cheap.
+    #[inline(never)]
+    fn commit_internal(&mut self) {
+        if std::thread::panicking() {
+            return; // committing during unwind would double-panic on unimplemented paths
+        }
+        if let Some(doc) = self.doc.try_doc_mut() {
+            let mut txn = Transaction {
+                doc,
+                state: self.state.take(),
+            };
+            txn.commit_view(&mut NoReporter);
+        }
+    }
 }
 
 /// Iterator struct used to traverse over all of the root level types defined in a corresponding [Doc].
-pub struct RootRefs<'doc>(std::collections::hash_map::Iter<'doc, Arc<str>, Box<Branch>>);
+pub struct RootRefs<'doc>(std::collections::hash_map::Iter<'doc, Arc<str>, Box<Node>>);
 
 impl<'doc> Iterator for RootRefs<'doc> {
     type Item = (&'doc str, Out);
@@ -1501,16 +1360,34 @@ impl<'doc> Iterator for RootRefs<'doc> {
     fn next(&mut self) -> Option<Self::Item> {
         let (key, branch) = self.0.next()?;
         let key = key.as_ref();
-        let ptr = BranchPtr::from(branch);
+        let ptr = NodePtr::from(branch);
         Some((key, ptr.into()))
     }
 }
 
-#[derive(Default)]
+/// Guids of subdocuments added, removed and loaded within a transaction.
+#[derive(Default, Debug, Clone, serde::Serialize)]
 pub struct Subdocs {
-    pub(crate) added: HashMap<DocAddr, Doc>,
-    pub(crate) removed: HashMap<DocAddr, Doc>,
-    pub(crate) loaded: HashMap<DocAddr, Doc>,
+    pub(crate) added: HashSet<crate::Uuid>,
+    pub(crate) removed: HashSet<crate::Uuid>,
+    pub(crate) loaded: HashSet<crate::Uuid>,
+}
+
+impl Subdocs {
+    /// Guids of subdocuments added to the document.
+    pub fn added(&self) -> &HashSet<crate::Uuid> {
+        &self.added
+    }
+
+    /// Guids of subdocuments removed from the document.
+    pub fn removed(&self) -> &HashSet<crate::Uuid> {
+        &self.removed
+    }
+
+    /// Guids of subdocuments which requested to be loaded.
+    pub fn loaded(&self) -> &HashSet<crate::Uuid> {
+        &self.loaded
+    }
 }
 
 /// A binary marker that can be assigned to a read-write transaction upon creation via

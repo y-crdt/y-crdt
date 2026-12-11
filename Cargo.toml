@@ -1,4 +1,5 @@
 [workspace]
+resolver = "3"
 
 members = [
   "yrs",
@@ -9,6 +10,11 @@ members = [
 [profile.release]
 # optimization over all codebase ( better optimization, slower build )
 codegen-units = 1
-opt-level = 3 
+opt-level = 3
 lto = true
 panic = 'abort'
+
+# size optimised WebAssembly build of ywasm (`npm run build` in ywasm/js)
+[profile.release-wasm]
+inherits = "release"
+opt-level = "z"

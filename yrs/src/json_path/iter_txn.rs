@@ -1,40 +1,36 @@
 use crate::any::AnyArrayIter;
 use crate::json_path::JsonPathToken;
-use crate::{Any, Array, JsonPath, JsonPathEval, Map, Out, ReadTxn, Xml, XmlFragment};
+use crate::{Any, DocHandle, JsonPath, JsonPathEval, Out, Transaction};
 
-impl<T> JsonPathEval for T
+impl<D> JsonPathEval for Transaction<D>
 where
-    T: ReadTxn,
+    D: DocHandle,
 {
     type Iter<'a>
-        = JsonPathIter<'a, T>
+        = JsonPathIter<'a, D>
     where
-        T: 'a;
+        D: 'a;
 
     /// Evaluate JSON path on the current transaction, starting from current transaction [Doc] as
     /// its root.
     ///
     /// # Example
     /// ```rust
-    /// use yrs::{any, Array, ArrayPrelim, Doc, In, JsonPath, JsonPathEval, Map, MapPrelim, Out, Transact, WriteTxn};
+    /// use yrs::{any, Delta, Doc, JsonPath, JsonPathEval, Out};
     ///
-    /// let doc = Doc::new();
+    /// let mut doc = Doc::new();
     /// let mut txn = doc.transact_mut();
-    /// let users = txn.get_or_insert_array("users");
     ///
     /// // populate the document with some data to query
-    /// users.insert(&mut txn, 0, MapPrelim::from([
-    ///     ("name".to_string(), In::Any(any!("Alice"))),
-    ///     ("surname".into(), In::Any(any!("Smith"))),
-    ///     ("age".into(), In::Any(any!(25))),
-    ///     (
-    ///         "friends".into(),
-    ///         In::from(ArrayPrelim::from([
-    ///             any!({ "name": "Bob", "nick": "boreas" }),
-    ///             any!({ "nick": "crocodile91" }),
-    ///         ])),
-    ///     ),
-    /// ]));
+    /// let friends = Delta::new()
+    ///     .insert(any!({ "name": "Bob", "nick": "boreas" }))
+    ///     .insert(any!({ "nick": "crocodile91" }));
+    /// let alice = Delta::new()
+    ///     .insert_attr("name", "Alice")
+    ///     .insert_attr("surname", "Smith")
+    ///     .insert_attr("age", 25)
+    ///     .insert_attr("friends", friends);
+    /// txn.node_mut("users").unwrap().insert(0, alice);
     ///
     /// let query = JsonPath::parse("$.users..friends.*.nick").unwrap();
     /// let values: Vec<Out> = txn.json_path(&query).collect();
@@ -45,8 +41,8 @@ where
     }
 }
 
-fn slice_iter<'a, T: ReadTxn>(
-    txn: &'a T,
+fn slice_iter<'a, D: DocHandle>(
+    txn: &'a Transaction<D>,
     value: Option<Out>,
     from: usize,
     to: usize,
@@ -59,28 +55,16 @@ fn slice_iter<'a, T: ReadTxn>(
                 iter.skip(from).take(to - from).step_by(by).map(Out::Any),
             ))
         }
-        Some(Out::YArray(array)) => {
-            let iter = array.iter(txn);
+        Some(Out::Node(node)) => {
+            let iter = txn.node(node.id)?.iter();
             Some(Box::new(iter.skip(from).take(to - from).step_by(by)))
-        }
-        Some(Out::YXmlElement(xml)) => {
-            let iter = xml.children(txn);
-            Some(Box::new(
-                iter.skip(from).take(to - from).step_by(by).map(Out::from),
-            ))
-        }
-        Some(Out::YXmlFragment(xml)) => {
-            let iter = xml.children(txn);
-            Some(Box::new(
-                iter.skip(from).take(to - from).step_by(by).map(Out::from),
-            ))
         }
         _ => None,
     }
 }
 
-fn any_iter<'a, T: ReadTxn>(
-    txn: &'a T,
+fn any_iter<'a, D: DocHandle>(
+    txn: &'a Transaction<D>,
     out: Option<Out>,
 ) -> Option<Box<dyn Iterator<Item = Out> + 'a>> {
     #[inline]
@@ -94,29 +78,22 @@ fn any_iter<'a, T: ReadTxn>(
             let iter = any.try_into_iter();
             iter.map(|iter| dyn_iter(iter.map(|(_, v)| Out::Any(v))))
         }
-        Some(Out::YArray(array)) => Some(dyn_iter(array.iter(txn))),
-        Some(Out::YXmlElement(elem)) => Some(dyn_iter(elem.children(txn).map(Out::from))),
-        Some(Out::YXmlFragment(elem)) => Some(dyn_iter(elem.children(txn).map(Out::from))),
-        Some(Out::YMap(map)) => Some(dyn_iter(map.into_iter(txn).map(|(_, value)| value))),
-        Some(Out::UndefinedRef(branch)) => {
-            // undefined ref only happens for root level types. These can be: ArrayRef, MapRef,
-            // XmlFragmentRef, TextRef. For JsonPath, we only care about ArrayRef and MapRef.
-            if branch.start.is_some() {
-                // a list component is not empty: we assume it's an Array
-                let array = crate::ArrayRef::from(branch);
-                Some(dyn_iter(array.iter(txn)))
+        Some(Out::Node(node)) => {
+            let node = txn.node(node.id)?;
+            // a node acts both as an indexed sequence and as a map: if its list component is
+            // empty, fall back onto its attributes
+            if node.len() != 0 {
+                Some(dyn_iter(node.iter()))
             } else {
-                // we assume it's a YMap
-                let map = crate::MapRef::from(branch);
-                Some(dyn_iter(map.into_iter(txn).map(|(_, value)| value)))
+                Some(dyn_iter(node.attr_values().collect::<Vec<_>>().into_iter()))
             }
         }
         _ => None,
     }
 }
 
-fn member_union_iter<'a, T: ReadTxn>(
-    txn: &'a T,
+fn member_union_iter<'a, D: DocHandle>(
+    txn: &'a Transaction<D>,
     value: Option<Out>,
     members: &'a [&'a str],
 ) -> Option<Box<dyn Iterator<Item = Out> + 'a>> {
@@ -127,20 +104,21 @@ fn member_union_iter<'a, T: ReadTxn>(
                 .flat_map(move |key| map.get(*key).cloned().map(Out::Any));
             Some(Box::new(iter))
         }
-        Some(Out::YMap(map)) => {
-            let iter = members.into_iter().flat_map(move |key| map.get(txn, *key));
+        Some(Out::Node(node)) => {
+            let node = txn.node(node.id)?;
+            let iter = members.into_iter().flat_map(move |key| node.attr(*key));
             Some(Box::new(iter))
         }
         None => {
-            let iter = members.into_iter().flat_map(move |key| txn.get(key));
+            let iter = members.into_iter().map(|key| Out::node(*key));
             Some(Box::new(iter))
         }
         _ => None,
     }
 }
 
-fn index_union_iter<'a, T: ReadTxn>(
-    txn: &'a T,
+fn index_union_iter<'a, D: DocHandle>(
+    txn: &'a Transaction<D>,
     value: Option<Out>,
     indices: &'a [i32],
 ) -> Option<Box<dyn Iterator<Item = Out> + 'a>> {
@@ -156,39 +134,16 @@ fn index_union_iter<'a, T: ReadTxn>(
             });
             Some(Box::new(iter))
         }
-        Some(Out::YArray(array)) => {
-            let len = array.len(txn);
+        Some(Out::Node(node)) => {
+            let node = txn.node(node.id)?;
+            let len = node.len();
             let iter = indices.into_iter().flat_map(move |i| {
                 let i = if *i < 0 {
                     (len as i32 + *i) as u32
                 } else {
                     *i as u32
                 };
-                array.get(txn, i)
-            });
-            Some(Box::new(iter))
-        }
-        Some(Out::YXmlFragment(xml)) => {
-            let len = xml.len(txn);
-            let iter = indices.into_iter().flat_map(move |i| {
-                let i = if *i < 0 {
-                    (len as i32 + *i) as u32
-                } else {
-                    *i as u32
-                };
-                xml.get(txn, i).map(Out::from)
-            });
-            Some(Box::new(iter))
-        }
-        Some(Out::YXmlElement(xml)) => {
-            let len = xml.len(txn);
-            let iter = indices.into_iter().flat_map(move |i| {
-                let i = if *i < 0 {
-                    (len as i32 + *i) as u32
-                } else {
-                    *i as u32
-                };
-                xml.get(txn, i).map(Out::from)
+                node.get(i)
             });
             Some(Box::new(iter))
         }
@@ -196,17 +151,17 @@ fn index_union_iter<'a, T: ReadTxn>(
     }
 }
 
-pub struct JsonPathIter<'a, T> {
-    txn: &'a T,
+pub struct JsonPathIter<'a, D: DocHandle> {
+    txn: &'a Transaction<D>,
     pattern: &'a [JsonPathToken<'a>],
     frame: ExecutionFrame<'a>,
 }
 
-impl<'a, T> JsonPathIter<'a, T>
+impl<'a, D> JsonPathIter<'a, D>
 where
-    T: ReadTxn,
+    D: DocHandle,
 {
-    fn new(txn: &'a T, path: &'a [JsonPathToken<'a>]) -> Self {
+    fn new(txn: &'a Transaction<D>, path: &'a [JsonPathToken<'a>]) -> Self {
         Self {
             txn,
             pattern: path.as_ref(),
@@ -215,9 +170,9 @@ where
     }
 }
 
-impl<'a, T> Iterator for JsonPathIter<'a, T>
+impl<'a, D> Iterator for JsonPathIter<'a, D>
 where
-    T: ReadTxn,
+    D: DocHandle,
 {
     type Item = Out;
 
@@ -337,32 +292,17 @@ where
     }
 }
 
-fn get_member<T: ReadTxn>(txn: &T, out: Option<&Out>, key: &str) -> Option<Out> {
+fn get_member<D: DocHandle>(txn: &Transaction<D>, out: Option<&Out>, key: &str) -> Option<Out> {
     match out {
-        None => txn.get(key),
-        Some(Out::YMap(map)) => map.get(txn, key),
+        None => Some(Out::node(key)),
         Some(Out::Any(Any::Map(map))) => map.get(key).map(|any| Out::Any(any.clone())),
-        Some(Out::YXmlElement(elem)) => elem.get_attribute(txn, key),
-        Some(Out::YXmlText(elem)) => elem.get_attribute(txn, key),
-        Some(Out::UndefinedRef(branch)) => {
-            // we assume it's a YMap
-            let map = crate::MapRef::from(*branch);
-            map.get(txn, key)
-        }
+        Some(Out::Node(node)) => txn.node(node.id.clone())?.attr(key),
         _ => None,
     }
 }
 
-fn get_index<T: ReadTxn>(txn: &T, out: Option<&Out>, idx: i32) -> Option<Out> {
+fn get_index<D: DocHandle>(txn: &Transaction<D>, out: Option<&Out>, idx: i32) -> Option<Out> {
     match out {
-        Some(Out::YArray(array)) => {
-            let idx = if idx < 0 {
-                array.len(txn) as i32 + idx
-            } else {
-                idx
-            } as u32;
-            array.get(txn, idx)
-        }
         Some(Out::Any(Any::Array(array))) => {
             let idx = if idx < 0 {
                 array.len() as i32 + idx
@@ -371,31 +311,14 @@ fn get_index<T: ReadTxn>(txn: &T, out: Option<&Out>, idx: i32) -> Option<Out> {
             } as usize;
             array.get(idx).cloned().map(Out::Any)
         }
-        Some(Out::YXmlFragment(elem)) => {
+        Some(Out::Node(node)) => {
+            let node = txn.node(node.id.clone())?;
             let idx = if idx < 0 {
-                elem.len(txn) as i32 + idx
+                node.len() as i32 + idx
             } else {
                 idx
             } as u32;
-            elem.get(txn, idx).map(Out::from)
-        }
-        Some(Out::YXmlElement(elem)) => {
-            let idx = if idx < 0 {
-                elem.len(txn) as i32 + idx
-            } else {
-                idx
-            } as u32;
-            elem.get(txn, idx).map(Out::from)
-        }
-        Some(Out::UndefinedRef(array)) => {
-            // we assume it's a YMap
-            let array = crate::ArrayRef::from(*array);
-            let idx = if idx < 0 {
-                array.len(txn) as i32 + idx
-            } else {
-                idx
-            } as u32;
-            array.get(txn, idx)
+            node.get(idx)
         }
         _ => None,
     }
@@ -458,65 +381,51 @@ type ScopeIterator<'a> = Box<dyn Iterator<Item = Out> + 'a>;
 
 #[cfg(test)]
 mod test {
-    use crate::updates::decoder::Decode;
-    use crate::{
-        any, Array, ArrayPrelim, Doc, In, JsonPath, JsonPathEval, MapPrelim, Out, ReadTxn,
-        Transact, Update, WriteTxn,
-    };
+    use crate::lib0::Decode;
+    use crate::{Delta, Doc, JsonPath, JsonPathEval, Out, Update, any};
 
     fn mixed_sample() -> Doc {
-        let doc = Doc::new();
+        let mut doc = Doc::new();
         let mut tx = doc.transact_mut();
-        let users = tx.get_or_insert_array("users");
+        let mut users = tx.node_mut("users").unwrap();
         users.insert(
-            &mut tx,
             0,
-            MapPrelim::from([
-                ("name".to_string(), In::Any(any!("Alice"))),
-                ("surname".into(), In::Any(any!("Smith"))),
-                ("age".into(), In::Any(any!(25))),
-                (
-                    "friends".into(),
-                    In::from(ArrayPrelim::from([
-                        any!({ "name": "Bob", "nick": "boreas" }),
-                        any!({ "nick": "crocodile91" }),
-                    ])),
+            Delta::new()
+                .insert_attr("name", any!("Alice"))
+                .insert_attr("surname", any!("Smith"))
+                .insert_attr("age", any!(25))
+                .insert_attr(
+                    "friends",
+                    Delta::new()
+                        .insert(any!({ "name": "Bob", "nick": "boreas" }))
+                        .insert(any!({ "nick": "crocodile91" })),
                 ),
-            ]),
         );
         users.insert(
-            &mut tx,
             1,
-            MapPrelim::from([
-                ("name".to_string(), In::Any(any!("Bob"))),
-                ("nick".into(), In::Any(any!("boreas"))),
-                ("age".into(), In::Any(any!(30))),
-            ]),
+            Delta::new()
+                .insert_attr("name", any!("Bob"))
+                .insert_attr("nick", any!("boreas"))
+                .insert_attr("age", any!(30)),
         );
         users.insert(
-            &mut tx,
             2,
-            MapPrelim::from([
-                ("nick".to_string(), In::Any(any!("crocodile91"))),
-                ("age".into(), In::Any(any!(35))),
-            ]),
+            Delta::new()
+                .insert_attr("nick", any!("crocodile91"))
+                .insert_attr("age", any!(35)),
         );
         users.insert(
-            &mut tx,
             3,
-            MapPrelim::from([
-                ("name".to_string(), In::Any(any!("Damian"))),
-                ("surname".into(), In::Any(any!("Smith"))),
-                ("age".into(), In::Any(any!(30))),
-            ]),
+            Delta::new()
+                .insert_attr("name", any!("Damian"))
+                .insert_attr("surname", any!("Smith"))
+                .insert_attr("age", any!(30)),
         );
         users.insert(
-            &mut tx,
             4,
-            MapPrelim::from([
-                ("name".to_string(), In::Any(any!("Elise"))),
-                ("age".into(), In::Any(any!(35))),
-            ]),
+            Delta::new()
+                .insert_attr("name", any!("Elise"))
+                .insert_attr("age", any!(35)),
         );
         drop(tx);
         doc
@@ -528,8 +437,8 @@ mod test {
         let path = JsonPath::parse("$.users").unwrap();
         let tx = doc.transact();
         let values: Vec<_> = tx.json_path(&path).collect();
-        let expected = tx.get("users").unwrap();
-        assert_eq!(values, vec![expected]);
+        let expected = tx.node("users").unwrap().id();
+        assert_eq!(values, vec![Out::node(expected)]);
     }
 
     #[test]
@@ -624,7 +533,7 @@ mod test {
         let doc_state = mixed_sample()
             .transact()
             .encode_state_as_update_v1(&Default::default());
-        let doc = Doc::new();
+        let mut doc = Doc::new();
         doc.transact_mut()
             .apply_update(Update::decode_v1(&doc_state).unwrap())
             .unwrap();

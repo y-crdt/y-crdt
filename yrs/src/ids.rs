@@ -2,8 +2,8 @@ use crate::block::{ClientID, ID};
 use crate::block_store::{BlockStore, ClientBlockList};
 use crate::slice::BlockSlice;
 use smallvec::SmallVec;
-use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::ops::Range;
 
 /// Trait for per-range values that can be merged when ranges overlap.
@@ -428,7 +428,7 @@ impl<T: Merge> IdRanges<T> {
         let other = other.0.as_slice();
         let mut i = 0usize;
 
-        for (ref range, ref value) in self.0.iter() {
+        for (range, value) in self.0.iter() {
             let mut start = range.start;
             let end = range.end;
 
@@ -476,7 +476,7 @@ impl<T: Merge> IdRanges<T> {
         let other = other.0.as_slice();
         let mut i = 0usize;
 
-        for (ref range, ref value) in self.0.iter() {
+        for (range, value) in self.0.iter() {
             while i < other.len() && other[i].0.end <= range.start {
                 i += 1;
             }
@@ -543,12 +543,6 @@ impl<T: Merge> IdRanges<T> {
         &self.0
     }
 
-    /// Direct mutable access to the inner SmallVec (crate-internal).
-    #[inline]
-    pub(crate) fn inner_mut(&mut self) -> &mut SmallVec<[(Range<u32>, T); 1]> {
-        &mut self.0
-    }
-
     /// Construct from raw SmallVec (crate-internal, assumes sorted/non-overlapping).
     #[inline]
     pub(crate) fn from_raw(raw: SmallVec<[(Range<u32>, T); 1]>) -> Self {
@@ -589,6 +583,71 @@ impl IdRanges<()> {
     }
 }
 
+/// Lazily splits `[clock, clock+len)` onto consecutive ranges, yielding the value of each range
+/// found in a client's ranges, or `None` for gaps - the shared core of `IdSet::slice` and
+/// `IdMap::slice`. When nothing matches, a single `None` range is yielded.
+pub(crate) struct RangesSlice<'a, T> {
+    /// Remaining ranges, starting at the first one which may overlap.
+    ranges: &'a [(Range<u32>, T)],
+    prev_end: u32,
+    end: u32,
+    /// A range found right after a gap, yielded on the next call.
+    pending: Option<(Range<u32>, &'a T)>,
+    emitted: bool,
+    done: bool,
+}
+
+impl<'a, T: Merge> RangesSlice<'a, T> {
+    pub fn new(ranges: Option<&'a IdRanges<T>>, clock: u32, len: u32) -> Self {
+        let ranges = ranges
+            .and_then(|r| r.find_start(clock).map(|i| &r.as_slice()[i..]))
+            .unwrap_or(&[]);
+        RangesSlice {
+            ranges,
+            prev_end: clock,
+            end: clock + len,
+            pending: None,
+            emitted: false,
+            done: false,
+        }
+    }
+}
+
+impl<'a, T> Iterator for RangesSlice<'a, T> {
+    type Item = (Range<u32>, Option<&'a T>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some((range, value)) = self.pending.take() {
+            self.prev_end = range.end;
+            return Some((range, Some(value)));
+        }
+        if self.done {
+            return None;
+        }
+        if let Some(((range, value), rest)) = self.ranges.split_first()
+            && range.start < self.end
+        {
+            self.ranges = rest;
+            self.emitted = true;
+            let start = range.start.max(self.prev_end);
+            let stop = range.end.min(self.end);
+            if self.prev_end < start {
+                let gap = self.prev_end..start;
+                self.pending = Some((start..stop, value));
+                return Some((gap, None));
+            }
+            self.prev_end = stop;
+            return Some((start..stop, Some(value)));
+        }
+        self.done = true;
+        // trailing gap, or the whole range if nothing matched
+        if !self.emitted || self.prev_end < self.end {
+            return Some((self.prev_end..self.end, None));
+        }
+        None
+    }
+}
+
 /// Generic map from [`ClientID`] to [`IdRanges<T>`], using a [`BTreeMap`] for
 /// sorted client iteration. This is the shared core of [`IdSet`] and `IdMap<A>`.
 #[derive(Clone, PartialEq, Eq)]
@@ -603,8 +662,8 @@ impl<T: Merge> Default for IdMapInner<T> {
 
 impl<T: Merge> IdMapInner<T> {
     #[inline]
-    pub fn new() -> Self {
-        Self::default()
+    pub const fn new() -> Self {
+        IdMapInner(BTreeMap::new())
     }
 
     /// Returns `true` if the map contains no clock ranges.
@@ -1206,7 +1265,7 @@ mod test {
     }
 
     use crate::test_utils::exchange_updates;
-    use crate::{Doc, IdSet, Options, ReadTxn, Text, Transact};
+    use crate::{Doc, IdSet, Options};
 
     /// Helper: collect (clock_start, len) tuples from iter_blocks.
     fn collect_slices(id_set: &IdSet, store: &BlockStore) -> Vec<(u32, u32)> {
@@ -1221,14 +1280,16 @@ mod test {
         // Single client, range exactly covers the block.
         let mut o = Options::default();
         o.client_id = ClientID::new(1);
-        let doc = Doc::with_options(o);
-        let txt = doc.get_or_insert_text("test");
-        txt.push(&mut doc.transact_mut(), "abcde"); // block: client=1, clock=0..5
+        let mut doc = Doc::with_options(o);
+        doc.transact_mut()
+            .node_mut("test")
+            .unwrap()
+            .push_text("abcde"); // block: client=1, clock=0..5
 
         let txn = doc.transact();
         let set = IdSet::from_iter([(ClientID::new(1), [0..5])]);
 
-        let result = collect_slices(&set, &txn.store().blocks);
+        let result = collect_slices(&set, &txn.doc().blocks);
         assert_eq!(result, vec![(0, 5)]);
     }
 
@@ -1237,14 +1298,16 @@ mod test {
         // Range covers the middle of a block — should trim both start and end.
         let mut o = Options::default();
         o.client_id = ClientID::new(1);
-        let doc = Doc::with_options(o);
-        let txt = doc.get_or_insert_text("test");
-        txt.push(&mut doc.transact_mut(), "abcdefghij"); // block: client=1, clock=0..10
+        let mut doc = Doc::with_options(o);
+        doc.transact_mut()
+            .node_mut("test")
+            .unwrap()
+            .push_text("abcdefghij"); // block: client=1, clock=0..10
 
         let txn = doc.transact();
         let set = IdSet::from_iter([(ClientID::new(1), [3..7])]);
 
-        let result = collect_slices(&set, &txn.store().blocks);
+        let result = collect_slices(&set, &txn.doc().blocks);
         assert_eq!(result, vec![(3, 4)]); // clocks 3,4,5,6
     }
 
@@ -1253,14 +1316,16 @@ mod test {
         // Range starts in the middle of the block but extends to the end.
         let mut o = Options::default();
         o.client_id = ClientID::new(1);
-        let doc = Doc::with_options(o);
-        let txt = doc.get_or_insert_text("test");
-        txt.push(&mut doc.transact_mut(), "abcde"); // block: client=1, clock=0..5
+        let mut doc = Doc::with_options(o);
+        doc.transact_mut()
+            .node_mut("test")
+            .unwrap()
+            .push_text("abcde"); // block: client=1, clock=0..5
 
         let txn = doc.transact();
         let set = IdSet::from_iter([(ClientID::new(1), [2..5])]);
 
-        let result = collect_slices(&set, &txn.store().blocks);
+        let result = collect_slices(&set, &txn.doc().blocks);
         assert_eq!(result, vec![(2, 3)]); // clocks 2,3,4
     }
 
@@ -1269,14 +1334,16 @@ mod test {
         // Range starts at the beginning of the block but ends before it.
         let mut o = Options::default();
         o.client_id = ClientID::new(1);
-        let doc = Doc::with_options(o);
-        let txt = doc.get_or_insert_text("test");
-        txt.push(&mut doc.transact_mut(), "abcde"); // block: client=1, clock=0..5
+        let mut doc = Doc::with_options(o);
+        doc.transact_mut()
+            .node_mut("test")
+            .unwrap()
+            .push_text("abcde"); // block: client=1, clock=0..5
 
         let txn = doc.transact();
         let set = IdSet::from_iter([(ClientID::new(1), [0..3])]);
 
-        let result = collect_slices(&set, &txn.store().blocks);
+        let result = collect_slices(&set, &txn.doc().blocks);
         assert_eq!(result, vec![(0, 3)]); // clocks 0,1,2
     }
 
@@ -1285,14 +1352,16 @@ mod test {
         // Two disjoint ranges within the same client's blocks.
         let mut o = Options::default();
         o.client_id = ClientID::new(1);
-        let doc = Doc::with_options(o);
-        let txt = doc.get_or_insert_text("test");
-        txt.push(&mut doc.transact_mut(), "abcdefghij"); // block: client=1, clock=0..10
+        let mut doc = Doc::with_options(o);
+        doc.transact_mut()
+            .node_mut("test")
+            .unwrap()
+            .push_text("abcdefghij"); // block: client=1, clock=0..10
 
         let txn = doc.transact();
         let set = IdSet::from_iter([(ClientID::new(1), [1..3, 7..9])]);
 
-        let result = collect_slices(&set, &txn.store().blocks);
+        let result = collect_slices(&set, &txn.doc().blocks);
         assert_eq!(result, vec![(1, 2), (7, 2)]);
     }
 
@@ -1301,23 +1370,23 @@ mod test {
         // Two clients, each with their own blocks and ranges.
         let mut o = Options::default();
         o.client_id = ClientID::new(1);
-        let d1 = Doc::with_options(o.clone());
-        let t1 = d1.get_or_insert_text("test");
-
+        let mut d1 = Doc::with_options(o.clone());
         o.client_id = ClientID::new(2);
-        let d2 = Doc::with_options(o);
-        let t2 = d2.get_or_insert_text("test");
+        let mut d2 = Doc::with_options(o);
 
-        t1.push(&mut d1.transact_mut(), "aaaaa"); // client=1, clock=0..5
-        exchange_updates(&[&d1, &d2]);
+        d1.transact_mut()
+            .node_mut("test")
+            .unwrap()
+            .push_text("aaaaa"); // client=1, clock=0..5
+        exchange_updates(&mut [&mut d1, &mut d2]);
 
-        t2.push(&mut d2.transact_mut(), "bbb"); // client=2, clock=0..3
-        exchange_updates(&[&d1, &d2]);
+        d2.transact_mut().node_mut("test").unwrap().push_text("bbb"); // client=2, clock=0..3
+        exchange_updates(&mut [&mut d1, &mut d2]);
 
         let txn = d1.transact();
         let set = IdSet::from_iter([(ClientID::new(1), [1..4]), (ClientID::new(2), [0..2])]);
 
-        let result = collect_slices(&set, &txn.store().blocks);
+        let result = collect_slices(&set, &txn.doc().blocks);
         assert_eq!(result, vec![(1, 3), (0, 2)]);
     }
 
@@ -1326,29 +1395,29 @@ mod test {
         // A single range that spans across two separate blocks for the same client.
         let mut o = Options::default();
         o.client_id = ClientID::new(1);
-        let d1 = Doc::with_options(o.clone());
-        let t1 = d1.get_or_insert_text("test");
-
+        let mut d1 = Doc::with_options(o.clone());
         o.client_id = ClientID::new(2);
-        let d2 = Doc::with_options(o);
-        let t2 = d2.get_or_insert_text("test");
+        let mut d2 = Doc::with_options(o);
 
-        t1.push(&mut d1.transact_mut(), "aaa"); // client=1, clock=0..3
-        exchange_updates(&[&d1, &d2]);
+        d1.transact_mut().node_mut("test").unwrap().push_text("aaa"); // client=1, clock=0..3
+        exchange_updates(&mut [&mut d1, &mut d2]);
 
         // d2 inserts in the middle, which will cause block split on integration
-        t2.insert(&mut d2.transact_mut(), 1, "bb"); // client=2, clock=0..2
-        exchange_updates(&[&d1, &d2]);
+        d2.transact_mut()
+            .node_mut("test")
+            .unwrap()
+            .insert_text(1, "bb"); // client=2, clock=0..2
+        exchange_updates(&mut [&mut d1, &mut d2]);
 
         // Append more to client=1
-        t1.push(&mut d1.transact_mut(), "cc"); // client=1, clock=3..5
+        d1.transact_mut().node_mut("test").unwrap().push_text("cc"); // client=1, clock=3..5
 
         // d1 store has client=1 blocks split around client=2's insertion.
         // A range covering clock 0..5 should yield all of them.
         let txn = d1.transact();
         let set = IdSet::from_iter([(ClientID::new(1), [0..5])]);
 
-        let slices: Vec<_> = set.iter_blocks(&txn.store().blocks).collect();
+        let slices: Vec<_> = set.iter_blocks(&txn.doc().blocks).collect();
         // Verify all clocks 0..5 are covered
         let total_len: u32 = slices.iter().map(|s| s.len()).sum();
         assert_eq!(total_len, 5);
@@ -1361,42 +1430,48 @@ mod test {
         // Range extends beyond what the client has — should only yield existing blocks.
         let mut o = Options::default();
         o.client_id = ClientID::new(1);
-        let doc = Doc::with_options(o);
-        let txt = doc.get_or_insert_text("test");
-        txt.push(&mut doc.transact_mut(), "abc"); // block: client=1, clock=0..3
+        let mut doc = Doc::with_options(o);
+        doc.transact_mut()
+            .node_mut("test")
+            .unwrap()
+            .push_text("abc"); // block: client=1, clock=0..3
 
         let txn = doc.transact();
         let set = IdSet::from_iter([(ClientID::new(1), [0..100])]); // range far past actual blocks
 
-        let result = collect_slices(&set, &txn.store().blocks);
+        let result = collect_slices(&set, &txn.doc().blocks);
         assert_eq!(result, vec![(0, 3)]);
     }
 
     #[test]
     fn iter_blocks_unknown_client() {
         // Range for a client that has no blocks in the store — yields nothing.
-        let doc = Doc::with_client_id(1);
-        let txt = doc.get_or_insert_text("test");
-        txt.push(&mut doc.transact_mut(), "abc");
+        let mut doc = Doc::with_client_id(1);
+        doc.transact_mut()
+            .node_mut("test")
+            .unwrap()
+            .push_text("abc");
 
         let txn = doc.transact();
         let set = IdSet::from_iter([(ClientID::new(999), [0..10])]);
 
-        let result = collect_slices(&set, &txn.store().blocks);
+        let result = collect_slices(&set, &txn.doc().blocks);
         assert!(result.is_empty());
     }
 
     #[test]
     fn iter_blocks_empty_map() {
         // Empty IdMapInner — yields nothing.
-        let doc = Doc::with_client_id(1);
-        let txt = doc.get_or_insert_text("test");
-        txt.push(&mut doc.transact_mut(), "abc");
+        let mut doc = Doc::with_client_id(1);
+        doc.transact_mut()
+            .node_mut("test")
+            .unwrap()
+            .push_text("abc");
 
         let txn = doc.transact();
         let empty = IdSet::default();
 
-        let result = collect_slices(&empty, &txn.store().blocks);
+        let result = collect_slices(&empty, &txn.doc().blocks);
         assert!(result.is_empty());
     }
 
@@ -1405,26 +1480,29 @@ mod test {
         // Multiple clients with multiple ranges, partial overlap on both.
         let mut o = Options::default();
         o.client_id = ClientID::new(1);
-        let d1 = Doc::with_options(o.clone());
-        let t1 = d1.get_or_insert_text("test");
-
+        let mut d1 = Doc::with_options(o.clone());
         o.client_id = ClientID::new(2);
-        let d2 = Doc::with_options(o);
-        let t2 = d2.get_or_insert_text("test");
+        let mut d2 = Doc::with_options(o);
 
-        t1.push(&mut d1.transact_mut(), "abcdefghij"); // client=1, clock=0..10
-        exchange_updates(&[&d1, &d2]);
+        d1.transact_mut()
+            .node_mut("test")
+            .unwrap()
+            .push_text("abcdefghij"); // client=1, clock=0..10
+        exchange_updates(&mut [&mut d1, &mut d2]);
 
-        t2.push(&mut d2.transact_mut(), "ABCDEFGH"); // client=2, clock=0..8
-        exchange_updates(&[&d1, &d2]);
+        d2.transact_mut()
+            .node_mut("test")
+            .unwrap()
+            .push_text("ABCDEFGH"); // client=2, clock=0..8
+        exchange_updates(&mut [&mut d1, &mut d2]);
 
         let txn = d1.transact();
-        let mut map = IdSet::from_iter([
+        let map = IdSet::from_iter([
             (ClientID::new(1), vec![2..5, 8..20]), // client=1: two partial ranges into the 10-char block
             (ClientID::new(2), vec![3..6]), // client=2: one partial range into the 8-char block
         ]);
 
-        let result = collect_slices(&map, &txn.store().blocks);
+        let result = collect_slices(&map, &txn.doc().blocks);
         // client=1 ranges: (2, 3) and (8, 2); client=2 range: (3, 3)
         assert_eq!(result, vec![(2, 3), (8, 2), (3, 3)]);
     }

@@ -1,9 +1,9 @@
 [package]
 name = "yffi"
-version = "0.28.2"
+version = "0.30.0"
 authors = ["Kevin Jahns <kevin.jahns@protonmail.com>", "Bartosz Sypytkowski <b.sypytkowski@gmail.com>"]
 keywords = ["crdt", "c-ffi", "yrs"]
-edition = "2018"
+edition = "2024"
 license = "MIT"
 description = "Bindings for the Yrs native C foreign function interface"
 
@@ -12,7 +12,8 @@ description = "Bindings for the Yrs native C foreign function interface"
 [dev-dependencies]
 
 [dependencies]
-yrs = { path = "../yrs", version = "0.28.2", features = ["weak"] }
+yrs = { path = "../yrs", version = "0.30.0", features = ["weak"] }
+serde = { version = "1.0" }
 serde_json = { version = "1.0" }
 
 [lib]

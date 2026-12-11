@@ -1,12 +1,10 @@
 use crate::block::ClientID;
-use crate::encoding::read::Error;
-use crate::updates::decoder::{Decode, Decoder};
-use crate::updates::encoder::{Encode, Encoder};
+use crate::lib0::{Cursor, Decode, Decoder, DecoderV2, Encode, Encoder, EncoderV2};
 use crate::utils::client_hasher::ClientHasher;
-use crate::{IdSet, ID};
+use crate::{ID, IdSet};
 use std::cmp::Ordering;
-use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::hash::BuildHasherDefault;
 use std::iter::FromIterator;
 
@@ -90,7 +88,7 @@ impl StateVector {
 
     /// Returns an iterator which enables to traverse over all clients and their known clock values
     /// described by a current state vector.
-    pub fn iter(&self) -> std::collections::hash_map::Iter<ClientID, u32> {
+    pub fn iter(&self) -> std::collections::hash_map::Iter<'_, ClientID, u32> {
         self.0.iter()
     }
 
@@ -115,12 +113,8 @@ impl FromIterator<(ClientID, u32)> for StateVector {
 }
 
 impl Decode for StateVector {
-    fn decode<D: Decoder>(decoder: &mut D) -> Result<Self, Error> {
+    fn decode<D: Decoder>(decoder: &mut D) -> Result<Self, crate::lib0::Error> {
         let len = decoder.read_var::<u32>()? as usize;
-        // Attempt to pre-allocate memory for the state vector. `len` is attacker-controlled
-        // (a few bytes can declare a huge count), so a fallible reservation turns an
-        // allocation bomb into a recoverable decode error instead of an abort. Mirrors the
-        // `try_reserve` pattern already used for blocks in `Update::decode`.
         let mut sv = HashMap::with_hasher(BuildHasherDefault::default());
         sv.try_reserve(len)?;
         let mut i = 0;
@@ -137,7 +131,10 @@ impl Decode for StateVector {
 impl Encode for StateVector {
     fn encode<E: Encoder>(&self, encoder: &mut E) {
         encoder.write_var(self.len());
-        for (&client, &clock) in self.iter() {
+        // highest client first, like yjs `writeStateVector`
+        let mut clients: Vec<_> = self.iter().collect();
+        clients.sort_unstable_by(|a, b| b.0.cmp(a.0));
+        for (&client, &clock) in clients {
             encoder.write_var(client.get());
             encoder.write_var(clock);
         }
@@ -190,10 +187,6 @@ impl Snapshot {
             delete_set,
         }
     }
-
-    pub(crate) fn is_visible(&self, id: &ID) -> bool {
-        self.state_map.get(&id.client) > id.clock && !self.delete_set.contains(id)
-    }
 }
 
 impl Encode for Snapshot {
@@ -201,23 +194,47 @@ impl Encode for Snapshot {
         self.delete_set.encode(encoder);
         self.state_map.encode(encoder)
     }
+
+    /// Same bytes as yjs `encodeSnapshotV2`, which writes no column buffers.
+    fn encode_v2(&self) -> Vec<u8> {
+        let mut encoder = EncoderV2::new();
+        self.encode(&mut encoder);
+        encoder.into_rest()
+    }
 }
 
 impl Decode for Snapshot {
-    fn decode<D: Decoder>(decoder: &mut D) -> Result<Self, Error> {
+    fn decode<D: Decoder>(decoder: &mut D) -> Result<Self, crate::lib0::Error> {
         let ds = IdSet::decode(decoder)?;
         let sm = StateVector::decode(decoder)?;
         Ok(Snapshot::new(sm, ds))
+    }
+
+    /// Reads the output of yjs `encodeSnapshotV2`.
+    fn decode_v2(data: &[u8]) -> Result<Self, crate::lib0::Error> {
+        Self::decode(&mut DecoderV2::rest(Cursor::new(data)))
     }
 }
 
 #[cfg(test)]
 mod test {
     use crate::block::ClientID;
-    use crate::updates::decoder::Decode;
-    use crate::{Doc, ReadTxn, StateVector, Text, Transact, WriteTxn};
+    use crate::lib0::{Decode, Encode};
+    use crate::{Doc, Snapshot, StateVector};
     use std::cmp::Ordering;
     use std::iter::FromIterator;
+
+    #[test]
+    fn snapshot_encoding_matches_yjs() {
+        // yjs `encodeSnapshot` and `encodeSnapshotV2` of one snapshot: clients 1 and 2,
+        // deletes 1:[1,3) 1:[6,9) 2:[1,2)
+        let v1 = [2, 2, 1, 1, 1, 1, 2, 1, 2, 6, 3, 2, 2, 3, 1, 10];
+        let v2 = [2, 2, 1, 1, 0, 1, 2, 1, 1, 3, 2, 2, 2, 3, 1, 10];
+        let snapshot = Snapshot::decode_v1(&v1).unwrap();
+        assert_eq!(Snapshot::decode_v2(&v2).unwrap(), snapshot);
+        assert_eq!(snapshot.encode_v1(), v1);
+        assert_eq!(snapshot.encode_v2(), v2);
+    }
 
     #[test]
     fn decode_rejects_length_amplification() {
@@ -287,10 +304,9 @@ mod test {
 
     #[test]
     fn ordering_one_of() {
-        let doc = Doc::with_client_id(1);
+        let mut doc = Doc::with_client_id(1);
         let mut txn = doc.transact_mut();
-        let txt = txn.get_or_insert_text("text");
-        txt.insert(&mut txn, 0, "a");
+        txn.node_mut("text").unwrap().insert_text(0, "a");
 
         let a = txn.state_vector();
         let b = StateVector::default();
