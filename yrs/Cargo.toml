@@ -7,7 +7,6 @@ authors = ["Kevin Jahns <kevin.jahns@pm.me>", "Bartosz Sypytkowski <b.sypytkowsk
 keywords = ["crdt", "yrs"]
 edition = "2024"
 autotests = false
-homepage = "https://github.com/y-crdt/y-crdt/"
 repository = "https://github.com/y-crdt/y-crdt/"
 readme = "./README.md"
 

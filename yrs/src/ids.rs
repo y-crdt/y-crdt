@@ -543,12 +543,6 @@ impl<T: Merge> IdRanges<T> {
         &self.0
     }
 
-    /// Direct mutable access to the inner SmallVec (crate-internal).
-    #[inline]
-    pub(crate) fn inner_mut(&mut self) -> &mut SmallVec<[(Range<u32>, T); 1]> {
-        &mut self.0
-    }
-
     /// Construct from raw SmallVec (crate-internal, assumes sorted/non-overlapping).
     #[inline]
     pub(crate) fn from_raw(raw: SmallVec<[(Range<u32>, T); 1]>) -> Self {

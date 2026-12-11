@@ -105,6 +105,7 @@ impl Reporter for NoReporter {
     type Encoder = EncoderV1;
 
     #[inline]
+    #[cfg_attr(not(feature = "loud-report"), allow(unused_variables))]
     fn committed(&mut self, txn: &Transaction<&Doc>) {
         #[cfg(feature = "loud-report")]
         {

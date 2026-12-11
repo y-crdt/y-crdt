@@ -1,8 +1,9 @@
-use crate::block::{Block, Item, ItemContent, ItemPtr};
+use crate::block::{Block, ItemContent, ItemPtr};
 use crate::formatter::formatted_len;
 use crate::lib0::{Decode, Decoder, Encode, Encoder};
 use crate::transaction::TransactionState;
-use crate::{Any, Assoc, ClientID, Doc, ID, In, IndexScope, Origin, Out, StickyIndex};
+use crate::{Any, ClientID, Doc, ID, In, Origin, Out};
+use crate::{Assoc, IndexScope, StickyIndex};
 use serde::de::{Error, MapAccess, Unexpected, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::borrow::Borrow;
@@ -195,7 +196,8 @@ impl Node {
         })
     }
 
-    pub(crate) fn from_delta(mut delta: crate::Delta<In>) -> (Box<Self>, Option<crate::Delta<In>>) {
+    pub(crate) fn from_delta(delta: crate::Delta<In>) -> (Box<Self>, Option<crate::Delta<In>>) {
+        let mut delta = delta;
         #[cfg(feature = "weak")]
         if let Some(link) = delta.link.take() {
             // weak links don't carry any content of their own
@@ -251,23 +253,6 @@ impl Node {
         self.content_len
     }
 
-    /// Get iterator over Block entries of an array component of a current root type.
-    /// Deleted blocks are skipped by this iterator.
-    pub(crate) fn iter<'a>(&'a self, doc: &'a Doc) -> Iter<'a> {
-        Iter::new(self.start.as_ref(), doc)
-    }
-
-    /// Returns a materialized value of non-deleted entry under a given `key` of a map component
-    /// of a current root type.
-    pub(crate) fn get(&self, _doc: &Doc, key: &str) -> Option<Out> {
-        let item = self.map.get(key)?;
-        if !item.is_deleted() {
-            item.content.get_last()
-        } else {
-            None
-        }
-    }
-
     /// Given an `index` parameter, returns an item content reference which contains that index
     /// together with an offset inside of this content, which points precisely to an `index`
     /// location within wrapping item content.
@@ -307,107 +292,6 @@ impl Node {
         state.delete(doc, item);
         prev
     }
-
-    /// Returns a first non-deleted item from an array component of a current root type.
-    pub(crate) fn first(&self) -> Option<&Item> {
-        let mut ptr = self.start.as_ref();
-        while let Some(item) = ptr.map(ItemPtr::deref) {
-            if item.is_deleted() {
-                ptr = item.right.as_ref();
-            } else {
-                return Some(item);
-            }
-        }
-
-        None
-    }
-
-    /// Given an `index` and start block `ptr`, returns a pair of block pointers.
-    ///
-    /// If `index` happens to point inside of an existing block content, such block will be split at
-    /// position of an `index`. In such case left tuple value contains end of a block pointer on
-    /// a left side of an `index` and a pointer to a block directly on the right side of an `index`.
-    ///
-    /// If `index` point to the end of a block and no splitting is necessary, tuple will return only
-    /// left side (beginning of a block), while right side will be `None`.
-    ///
-    /// If `index` is outside the range of an array component of current branch node, both tuple
-    /// values will be `None`.
-    fn index_to_ptr(
-        doc: &mut Doc,
-        mut ptr: Option<ItemPtr>,
-        mut index: u32,
-    ) -> (Option<ItemPtr>, Option<ItemPtr>) {
-        let encoding = doc.options.offset_kind;
-        while let Some(item) = ptr {
-            let content_len = item.content_len(encoding);
-            if !item.is_deleted() && item.is_countable() {
-                if index == content_len {
-                    let left = ptr;
-                    let right = item.right.clone();
-                    return (left, right);
-                } else if index < content_len {
-                    let index = if let ItemContent::String(s) = &item.content {
-                        s.block_offset(index, encoding)
-                    } else {
-                        index
-                    };
-                    let right = doc.blocks.split_block(item, index, encoding);
-                    return (ptr, right);
-                }
-                index -= content_len;
-            }
-            ptr = item.right.clone();
-        }
-        (None, None)
-    }
-    /// Removes up to a `len` of countable elements from current branch sequence, starting at the
-    /// given `index`. Returns number of removed elements.
-    pub(crate) fn remove_at(
-        &self,
-        doc: &mut Doc,
-        state: &mut TransactionState,
-        index: u32,
-        len: u32,
-    ) -> u32 {
-        let mut remaining = len;
-        let start = { self.start };
-        let (_, mut ptr) = if index == 0 {
-            (None, start)
-        } else {
-            Node::index_to_ptr(doc, start, index)
-        };
-        while remaining > 0 {
-            if let Some(item) = ptr {
-                let encoding = doc.options.offset_kind;
-                if !item.is_deleted() {
-                    let content_len = item.content_len(encoding);
-                    let (l, r) = if remaining < content_len {
-                        let offset = if let ItemContent::String(s) = &item.content {
-                            s.block_offset(remaining, encoding)
-                        } else {
-                            remaining
-                        };
-                        remaining = 0;
-                        let new_right = doc.blocks.split_block(item, offset, encoding);
-                        (item, new_right)
-                    } else {
-                        remaining -= content_len;
-                        (item, item.right.clone())
-                    };
-                    state.delete(doc, l);
-                    ptr = r;
-                } else {
-                    ptr = item.right.clone();
-                }
-            } else {
-                break;
-            }
-        }
-
-        len - remaining
-    }
-
     /// Path from node `from` down to `to`, with indexes counted in content formatted by `fmt`
     /// (a port of Yjs `getPathTo`).
     pub(crate) fn path<F: crate::DeltaFormatter>(
@@ -447,27 +331,6 @@ impl Node {
             }
         }
         path
-    }
-}
-
-pub(crate) struct Iter<'a> {
-    ptr: Option<&'a ItemPtr>,
-    _doc: &'a Doc,
-}
-
-impl<'a> Iter<'a> {
-    fn new(ptr: Option<&'a ItemPtr>, doc: &'a Doc) -> Self {
-        Iter { ptr, _doc: doc }
-    }
-}
-
-impl<'a> Iterator for Iter<'a> {
-    type Item = &'a Item;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let item = self.ptr.take()?;
-        self.ptr = item.right.as_ref();
-        Some(item)
     }
 }
 

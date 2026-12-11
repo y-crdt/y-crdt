@@ -672,28 +672,6 @@ impl<A: AttributeValue> DiffFormatter<A> {
         }
     }
 
-    /// Content inserted since the base doc.
-    #[inline]
-    pub(crate) fn inserts(&self) -> &IdMap<A> {
-        &self.inserts
-    }
-
-    /// Content deleted since the base doc, minus `inserts`.
-    #[inline]
-    pub(crate) fn deletes(&self) -> &IdMap<A> {
-        &self.deletes
-    }
-
-    /// Copies of the restored content within a `range`, each with the clock it starts at.
-    pub(crate) fn restored_in(&self, range: &BlockRange, mut f: impl FnMut(u32, ItemContent)) {
-        let clocks = range.clock..range.clock + range.len;
-        self.gc_slices(range.client, clocks, |r, kind| {
-            if let AttributedFragmentKind::Restored { content, offset } = kind {
-                f(r.start, slice_content(content, offset, r.end - r.start));
-            }
-        });
-    }
-
     /// Splits a gc'd `range` into restored and opaque parts.
     fn gc_slices<'f>(
         &'f self,

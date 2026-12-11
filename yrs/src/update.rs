@@ -497,47 +497,6 @@ impl Update {
         Ok(None)
     }
 
-    fn next_target<'a, 'b>(
-        client_block_ref_ids: &'a mut Vec<ClientID>,
-        blocks: &'b mut BlockSet,
-    ) -> Option<(ClientID, &'b mut VecDeque<Block>)> {
-        while let Some(id) = client_block_ref_ids.pop() {
-            match blocks.clients.get(&id) {
-                Some(client_blocks) if !client_blocks.is_empty() => {
-                    // we need to borrow client_blocks in mutable context AND we're
-                    // doing so in a loop at the same time - this combination causes
-                    // Rust borrow checker go nuts. TODO: remove the unsafe block
-                    let client_blocks = unsafe {
-                        (client_blocks as *const VecDeque<Block> as *mut VecDeque<Block>)
-                            .as_mut()
-                            .unwrap()
-                    };
-                    return Some((id, client_blocks));
-                }
-                _ => {}
-            }
-        }
-        None
-    }
-
-    fn return_stack(stack: Vec<Block>, refs: &mut BlockSet, remaining: &mut BlockSet) {
-        for item in stack.into_iter() {
-            let client = item.id().client;
-            // remove client from clientsStructRefsIds to prevent users from applying the same update again
-            if let Some(mut unapplicable_items) = refs.clients.remove(&client) {
-                // decrement because we weren't able to apply previous operation
-                unapplicable_items.push_front(item);
-                remaining.clients.insert(client, unapplicable_items);
-            } else {
-                // item was the last item on clientsStructRefs and the field was already cleared.
-                // Add item to restStructs and continue
-                let mut blocks = VecDeque::with_capacity(1);
-                blocks.push_back(item);
-                remaining.clients.insert(client, blocks);
-            }
-        }
-    }
-
     fn decode_block<D: Decoder>(
         id: ID,
         decoder: &mut D,

@@ -1,9 +1,11 @@
-use crate::block::{ItemContent, ItemPtr};
+use crate::Doc;
+use crate::block::ItemContent;
+use crate::block::ItemPtr;
 use crate::cursor::Cursor;
 use crate::formatter::{DefaultFormatter, DeltaFormatter, formatted_len};
 use crate::lib0::{Decode, Decoder, Encode, Encoder};
 use crate::node::NodePtr;
-use crate::{ClientID, Doc, DocHandle, ID, NodeID, NodeRef, Transaction};
+use crate::{ClientID, DocHandle, ID, NodeID, NodeRef, Transaction};
 use serde::de::{MapAccess, Visitor};
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -278,21 +280,6 @@ impl StickyIndex {
             None => IndexScope::Absolute(branch.id()),
         };
         Some(Self::new(context, assoc))
-    }
-
-    pub(crate) fn within_range(&self, ptr: Option<ItemPtr>) -> bool {
-        if self.assoc == Assoc::Before {
-            false
-        } else if let Some(item) = ptr.as_deref() {
-            if let Some(ptr) = item.left {
-                if let Some(pos) = self.id() {
-                    return ptr.last_id() != *pos;
-                }
-            }
-            false
-        } else {
-            true
-        }
     }
 
     pub(crate) fn get_item(&self, doc: &Doc) -> Option<ItemPtr> {
@@ -877,7 +864,10 @@ mod test {
             .unwrap()
             .sticky_index(5, Assoc::After)
             .unwrap();
-        assert_eq!(root_end, StickyIndex::from_type("text".into(), Assoc::After));
+        assert_eq!(
+            root_end,
+            StickyIndex::from_type("text".into(), Assoc::After)
+        );
         assert_eq!(
             nested_end,
             StickyIndex::from_type(nested.clone(), Assoc::After)

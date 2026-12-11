@@ -6,7 +6,6 @@ keywords = ["crdt", "wasm", "yrs"]
 edition = "2024"
 license = "MIT"
 description = "High performance implementation of the Yjs CRDT"
-homepage = "https://github.com/yjs/y-crdt/"
 repository = "https://github.com/yjs/y-crdt/"
 readme = "./README.md"
 

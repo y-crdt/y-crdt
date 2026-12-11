@@ -191,6 +191,7 @@ impl<'a> BlockRef<'a> {
         unsafe { &mut *self.cell.get() }
     }
 
+    #[cfg(test)]
     pub fn as_item(&self) -> Option<&'a Item> {
         if let Block::Item(item) = self.as_ref() {
             Some(item)
@@ -857,9 +858,9 @@ impl Item {
                 let mut parent = *self.parent.as_node().unwrap();
                 parent.has_formatting = true;
             }
+            #[cfg(feature = "weak")]
             ItemContent::Node(branch) => {
                 let ptr = NodePtr::from(branch);
-                #[cfg(feature = "weak")]
                 if let TypeRef::WeakLink(source) = &ptr.type_ref {
                     source.materialize(doc, ptr);
                 }
@@ -1380,15 +1381,6 @@ impl BlockRange {
         let next = BlockRange::new(ID::new(self.client, self.clock + offset), self.len - offset);
         self.len = offset;
         next
-    }
-
-    pub(crate) fn integrate(&mut self, pivot: u32) -> bool {
-        if pivot > 0 {
-            self.clock += pivot;
-            self.len -= pivot;
-        }
-
-        false
     }
 
     #[inline]

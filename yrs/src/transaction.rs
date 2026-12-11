@@ -2,12 +2,10 @@ use crate::block::{ID, Item, ItemContent, ItemPtr};
 use crate::formatter::{DefaultFormatter, DeltaFormatter};
 use crate::gc::GCCollector;
 use crate::id_set::DeleteSet;
-use crate::iter::TxnIterator;
 use crate::lib0::{Encode, Encoder, EncoderV1, EncoderV2};
 use crate::node::{Node, NodePtr, TypePtr, TypeRef};
 use crate::node_ref::get_delta;
 use crate::reporter::{NoReporter, Reporter};
-use crate::slice::BlockSlice;
 use crate::undo::{Scope, UndoStack};
 use crate::update::Update;
 use crate::utils::OptionExt;
@@ -1301,36 +1299,6 @@ impl TransactionState {
         if trigger {
             let e = self.changed.entry(parent).or_default();
             e.insert(parent_sub.clone());
-        }
-    }
-    pub(crate) fn split_by_snapshot(&mut self, doc: &mut Doc, snapshot: &Snapshot) {
-        let mut merge_blocks: Vec<ID> = Vec::new();
-        let blocks = &mut doc.blocks;
-        for (&client, &clock) in snapshot.state_map.iter() {
-            if let Some(ptr) = blocks.get_item(&ID::new(client, clock)) {
-                let ptr_clock = ptr.id.clock;
-                if ptr_clock < clock {
-                    if let Some(right) = blocks.split_block_inner(ptr, clock - ptr_clock) {
-                        merge_blocks.push(*right.id());
-                    }
-                }
-            }
-        }
-
-        self.merge_blocks.append(&mut merge_blocks);
-        let mut deleted = snapshot.delete_set.blocks();
-        loop {
-            let Some(slice) = deleted.next(&doc.transact()) else {
-                break;
-            };
-            if let BlockSlice::Item(slice) = slice {
-                //TODO: we technically don't need to physically split underlying item in two
-                // if we were to use block slices all the way down.
-
-                // split the blocks by delete set
-                let ptr = doc.materialize(slice); // without loop this would fail on borrow checker
-                self.merge_blocks.push(ptr.id);
-            }
         }
     }
     #[cfg(feature = "weak")]

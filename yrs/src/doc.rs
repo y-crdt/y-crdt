@@ -612,6 +612,7 @@ impl Doc {
     }
 
     /// Returns a mutable reference to a subdoc by guid.
+    #[allow(unused)]
     pub(crate) fn subdoc_mut(&mut self, guid: &Uuid) -> Option<&mut Doc> {
         self.subdocs.get_mut(guid).map(Box::as_mut)
     }
@@ -1368,7 +1369,10 @@ mod test {
         options.skip_gc = true;
 
         let mut d1 = Doc::with_options(options);
-        d1.transact_mut().node_mut("text").unwrap().insert_text(0, "h");
+        d1.transact_mut()
+            .node_mut("text")
+            .unwrap()
+            .insert_text(0, "h");
         let snapshot = d1.transact_mut().snapshot();
         d1.transact_mut()
             .node_mut("text")
@@ -2194,7 +2198,10 @@ mod test {
         let insert_after = |doc: &mut Doc, after: &str, chunk: &str| {
             let mut txn = doc.transact_mut();
             let mut txt = txn.node_mut("t").unwrap();
-            let index = txt.to_string().find(after).map_or(0, |i| (i + after.len()) as u32);
+            let index = txt
+                .to_string()
+                .find(after)
+                .map_or(0, |i| (i + after.len()) as u32);
             txt.insert_text(index, chunk);
             let mut r = Report::new(EncoderV1::new());
             txn.commit(&mut r);

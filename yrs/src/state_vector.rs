@@ -187,10 +187,6 @@ impl Snapshot {
             delete_set,
         }
     }
-
-    pub(crate) fn is_visible(&self, id: &ID) -> bool {
-        self.state_map.get(&id.client) > id.clock && !self.delete_set.contains(id)
-    }
 }
 
 impl Encode for Snapshot {

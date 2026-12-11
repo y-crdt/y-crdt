@@ -136,6 +136,7 @@ impl ItemSlice {
     }
 
     /// Returns [BlockRange] representing part of the item covered by current slice.
+    #[allow(unused)]
     pub fn range(&self) -> BlockRange {
         BlockRange::new(self.id(), self.end - self.start + 1)
     }
@@ -173,19 +174,6 @@ impl ItemSlice {
     /// Checks if an underlying [Item] has been marked as deleted.
     pub fn is_deleted(&self) -> bool {
         self.ptr.is_deleted()
-    }
-
-    /// Checks if an underlying [Item] has been marked as countable.
-    pub fn is_countable(&self) -> bool {
-        self.ptr.is_countable()
-    }
-
-    /// Checks if provided `id` exists within the bounds described by current [ItemSlice].
-    pub fn contains_id(&self, id: &ID) -> bool {
-        let myself = self.ptr.id();
-        myself.client == id.client
-            && id.clock >= myself.clock + self.start
-            && id.clock <= myself.clock + self.end
     }
 
     pub fn encode<E: Encoder>(&self, encoder: &mut E) {
@@ -251,6 +239,7 @@ impl ItemSlice {
     ///
     /// If an underlying block is responsible for clock range of [0..10) and current slice is [2..8)
     /// then right slice returned by this method will be [8..10).
+    #[allow(unused)]
     pub fn right(&self) -> Option<ItemSlice> {
         let last_clock = self.ptr.len() - 1;
         if self.end == last_clock {
@@ -271,6 +260,7 @@ impl ItemSlice {
     ///
     /// If an underlying block is responsible for clock range of [0..10) and current slice is [2..8)
     /// then right slice returned by this method will be [0..2).
+    #[allow(unused)]
     pub fn left(&self) -> Option<ItemSlice> {
         if self.start == 0 {
             let item = self.ptr.deref();

@@ -115,6 +115,7 @@ impl<'f, F: DeltaFormatter> Cursor<'f, F> {
     }
 
     #[inline]
+    #[allow(unused)]
     pub fn left(&self) -> Option<ItemPtr> {
         self.left
     }
@@ -130,11 +131,6 @@ impl<'f, F: DeltaFormatter> Cursor<'f, F> {
         }
     }
 
-    #[inline]
-    pub fn parent(&self) -> NodePtr {
-        self.parent
-    }
-
     /// Number of visible elements before the cursor.
     #[inline]
     pub fn index(&self) -> u32 {
@@ -145,12 +141,6 @@ impl<'f, F: DeltaFormatter> Cursor<'f, F> {
     #[inline]
     pub fn attrs(&self) -> Option<&Attrs> {
         self.attrs.as_deref()
-    }
-
-    /// Returns `true` if there are no more items to the right of the cursor.
-    #[inline]
-    pub fn finished(&self) -> bool {
-        self.right.is_none()
     }
 
     /// Moves the cursor over the (remainder of the) `right` item. Returns `false` if the cursor

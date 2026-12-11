@@ -18,16 +18,6 @@ pub struct ClientState<T> {
     pub data: Option<T>,
 }
 
-impl<T> ClientState<T> {
-    fn new(clock: u32, last_updated: Timestamp, data: Option<T>) -> Self {
-        ClientState {
-            clock,
-            last_updated,
-            data,
-        }
-    }
-}
-
 impl<T> Default for ClientState<T> {
     #[inline]
     fn default() -> Self {
