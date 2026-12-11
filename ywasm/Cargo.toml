@@ -1,6 +1,6 @@
 [package]
 name = "ywasm"
-version = "0.28.2"
+version = "0.30.0"
 authors = ["Kevin Jahns <kevin.jahns@protonmail.com>", "Bartosz Sypytkowski <b.sypytkowski@gmail.com>"]
 keywords = ["crdt", "wasm", "yrs"]
 edition = "2024"
@@ -17,7 +17,7 @@ crate-type = ["cdylib", "rlib"]
 default = ["console_error_panic_hook"]
 
 [dependencies]
-yrs = { path = "../yrs", version = "0.28.2" }
+yrs = { path = "../yrs", version = "0.30.0" }
 wasm-bindgen = { version = "0.2" }
 js-sys = "0.3"
 
