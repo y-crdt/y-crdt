@@ -98,7 +98,12 @@ impl Decode for IdRanges<()> {
         // for the common small case. (State vector / block decoding use `try_reserve` directly.)
         let mut ranges = SmallVec::new();
         for _ in 0..len {
-            ranges.push((Range::decode(decoder)?, ()));
+            let range = Range::decode(decoder)?;
+            // A range that holds no clock is dropped, as `IdRanges::insert_with` drops it. Kept, it
+            // would still split the block it points into when the delete set is applied.
+            if range.start < range.end {
+                ranges.push((range, ()));
+            }
         }
         Ok(IdRanges::from_raw(ranges))
     }
@@ -629,6 +634,17 @@ pub(crate) mod test {
     use crate::{Doc, Options, ReadTxn, Text, Transact, ID};
     use std::collections::HashSet;
     use std::fmt::Debug;
+
+    #[test]
+    fn a_client_without_ranges_round_trips() {
+        // `IdSet::from_iter` can store a client without ranges. Encoding and decoding such a set
+        // gives the same set back.
+        let set = IdSet::from_iter([
+            (ClientID::new(7), Vec::<Range<u32>>::new()),
+            (ClientID::new(8), vec![1..3]),
+        ]);
+        assert_eq!(IdSet::decode_v1(&set.encode_v1()).unwrap(), set);
+    }
 
     /// Helper to build an IdRange from a list of ranges.
     fn id_range(ranges: impl IntoIterator<Item = Range<u32>>) -> IdRange {
