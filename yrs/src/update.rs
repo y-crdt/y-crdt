@@ -1786,6 +1786,7 @@ mod test {
         use crate::block::{BLOCK_GC_REF_NUMBER, BLOCK_SKIP_REF_NUMBER};
         use crate::encoding::read::{Error, MalformedKind};
         use crate::updates::decoder::Decode;
+        use crate::updates::encoder::Encode;
         use crate::{Doc, GetString, ReadTxn, StateVector, Text, Transact, Update};
         use std::assert_matches;
 
@@ -1863,6 +1864,72 @@ mod test {
                 Update::decode_v1(&bytes),
                 Err(Error::Malformed(MalformedKind::EmptyBlock))
             );
+        }
+
+        /// "a😀b" from client 7, which counts its clocks in UTF-16: a=0, 😀=1..3, b=3.
+        fn doc_with_a_surrogate_pair(offset_kind: crate::OffsetKind) -> Doc {
+            let doc = Doc::with_options(crate::Options {
+                client_id: crate::block::ClientID::new(7),
+                offset_kind,
+                skip_gc: true,
+                ..crate::Options::default()
+            });
+            let text = doc.get_or_insert_text("text");
+            text.insert(&mut doc.transact_mut(), 0, "a😀b");
+            doc
+        }
+
+        #[test]
+        fn empty_delete_ranges_change_nothing() {
+            // A range of length 0 deletes nothing. Kept, it made `apply_delete` split the item it
+            // points into: between the two halves of a surrogate pair, both become U+FFFD.
+            for offset_kind in [crate::OffsetKind::Bytes, crate::OffsetKind::Utf16] {
+                let doc = doc_with_a_surrogate_pair(offset_kind);
+                let text = doc.get_or_insert_text("text");
+                let before = doc
+                    .transact()
+                    .encode_state_as_update_v1(&StateVector::default());
+
+                // no blocks; a delete set with client 7 and one range: clock 2, length 0
+                let update = Update::decode_v1(&[0, 1, 7, 1, 2, 0]).unwrap();
+                doc.transact_mut().apply_update(update).unwrap();
+                assert_eq!(text.get_string(&doc.transact()), "a😀b");
+                let after = doc
+                    .transact()
+                    .encode_state_as_update_v1(&StateVector::default());
+                assert_eq!(after, before);
+
+                // the same for a client the document has never seen: nothing to wait for
+                let update = Update::decode_v1(&[0, 1, 99, 1, 5, 0]).unwrap();
+                doc.transact_mut().apply_update(update).unwrap();
+                assert!(doc.transact().store().pending_ds().is_none());
+                assert!(!doc.transact().has_missing_updates());
+
+                // beside a real range (clock 3, length 1: "b"), only the real one deletes
+                let update = Update::decode_v1(&[0, 1, 7, 2, 2, 0, 3, 1]).unwrap();
+                doc.transact_mut().apply_update(update).unwrap();
+                assert_eq!(text.get_string(&doc.transact()), "a😀");
+            }
+
+            // a decoded update is encoded again without the empty range: no blocks, and client 7
+            // with no ranges; the same after a V2 round trip
+            let update = Update::decode_v1(&[0, 1, 7, 1, 2, 0]).unwrap();
+            assert_eq!(update.encode_v1(), vec![0, 1, 7, 0]);
+            let update = Update::decode_v2(&update.encode_v2()).unwrap();
+            assert_eq!(update.encode_v1(), vec![0, 1, 7, 0]);
+        }
+
+        #[test]
+        fn snapshot_with_an_empty_delete_range_leaves_the_text_alone() {
+            let doc = doc_with_a_surrogate_pair(crate::OffsetKind::Utf16);
+            let text = doc.get_or_insert_text("text");
+            let state = doc.transact().state_vector();
+            // a delete set with client 7 and one range: clock 2, length 0
+            let deleted = crate::IdSet::decode_v1(&[1, 7, 1, 2, 0]).unwrap();
+            let snapshot = crate::Snapshot::new(state, deleted);
+            let mut txn = doc.transact_mut();
+            let _ = text.diff_range(&mut txn, Some(&snapshot), None, |_| ());
+            assert_eq!(text.get_string(&txn), "a😀b");
         }
     }
 }
