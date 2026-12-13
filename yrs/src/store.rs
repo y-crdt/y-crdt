@@ -72,7 +72,7 @@ impl Store {
             skip_gc: options.skip_gc,
             cleanup_formatting: options.cleanup_formatting,
             types: HashMap::default(),
-            blocks: BlockStore::default(),
+            blocks: BlockStore::new(options.offset_kind),
             subdocs: HashMap::default(),
             linked_by: HashMap::default(),
             events: None,
@@ -300,6 +300,7 @@ impl Store {
     /// Returns a block created this way, that represents the boundaries that current [ItemSlice]
     /// was representing.
     pub(crate) fn materialize(&mut self, mut slice: ItemSlice) -> ItemPtr {
+        let offset_kind = self.offset_kind;
         let id = slice.id().clone();
         let blocks = self.blocks.get_client_mut(&id.client).unwrap();
         let mut links = None;
@@ -313,7 +314,10 @@ impl Store {
             slice.ptr
         } else {
             let mut i = blocks.find_index(id.clock).unwrap();
-            if let Some(new) = slice.ptr.splice(slice.start, OffsetKind::Utf16) {
+            if let Some(new) = slice
+                .ptr
+                .splice(slice.start, OffsetKind::Utf16, offset_kind)
+            {
                 if let Some(source) = links.clone() {
                     let dest = self
                         .linked_by
@@ -339,7 +343,9 @@ impl Store {
                 let last_id = slice.last_id();
                 blocks.find_index(last_id.clock).unwrap()
             };
-            let new = ptr.splice(slice.len(), OffsetKind::Utf16).unwrap();
+            let new = ptr
+                .splice(slice.len(), OffsetKind::Utf16, offset_kind)
+                .unwrap();
             if let Some(source) = links {
                 let dest = self
                     .linked_by

@@ -2969,6 +2969,80 @@ mod test {
     }
 
     #[test]
+    fn bytes_len_after_remote_surrogate_pair_split() {
+        // A peer that counts in UTF-16, as Yjs does, can split a surrogate pair. Each broken half
+        // becomes U+FFFD, which takes 3 bytes in UTF-8, so a document that counts in bytes sees
+        // its text grow by 2 bytes. Its length must follow, and deleting everything, locally or
+        // through the peer, must bring it back to 0.
+        let cases: [(&str, fn(&TextRef, &mut TransactionMut)); 4] = [
+            ("a\u{FFFD}b", |t, txn| t.remove_range(txn, 2, 1)),
+            ("a\u{FFFD}b", |t, txn| t.remove_range(txn, 1, 1)),
+            ("a\u{FFFD}", |t, txn| t.remove_range(txn, 2, 2)),
+            ("a\u{FFFD}Z\u{FFFD}b", |t, txn| t.insert(txn, 2, "Z")),
+        ];
+        for (expected, op) in cases {
+            for delete_locally in [true, false] {
+                let utf16 = utf16_doc(ClientID::new(1));
+                let bytes = Doc::with_options(Options {
+                    client_id: ClientID::new(2),
+                    offset_kind: OffsetKind::Bytes,
+                    ..Options::default()
+                });
+                let t1 = utf16.get_or_insert_text("text");
+                let t2 = bytes.get_or_insert_text("text");
+                t1.insert(&mut utf16.transact_mut(), 0, "a😀b");
+                exchange_updates(&[&utf16, &bytes]);
+                // the pair is split on `bytes` while it applies the peer's update
+                op(&t1, &mut utf16.transact_mut());
+                exchange_updates(&[&utf16, &bytes]);
+                {
+                    let txn = bytes.transact();
+                    assert_eq!(t2.get_string(&txn), expected);
+                    assert_eq!(t2.len(&txn), expected.len() as u32);
+                }
+                if delete_locally {
+                    let mut txn = bytes.transact_mut();
+                    let len = t2.len(&txn);
+                    t2.remove_range(&mut txn, 0, len);
+                } else {
+                    let mut txn = utf16.transact_mut();
+                    let len = t1.len(&txn);
+                    t1.remove_range(&mut txn, 0, len);
+                }
+                exchange_updates(&[&utf16, &bytes]);
+                let txn = bytes.transact();
+                assert_eq!(t2.get_string(&txn), "");
+                assert_eq!(t2.len(&txn), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn bytes_len_after_remote_split_of_a_deleted_surrogate_pair() {
+        // The byte-counting document deletes 😀 while a UTF-16 peer inserts between its halves.
+        // Applying the insertion splits the deleted pair, which is not part of the length.
+        for skip_gc in [true, false] {
+            let utf16 = utf16_doc(ClientID::new(1));
+            let bytes = Doc::with_options(Options {
+                client_id: ClientID::new(2),
+                offset_kind: OffsetKind::Bytes,
+                skip_gc,
+                ..Options::default()
+            });
+            let t1 = utf16.get_or_insert_text("text");
+            let t2 = bytes.get_or_insert_text("text");
+            t1.insert(&mut utf16.transact_mut(), 0, "a😀b");
+            exchange_updates(&[&utf16, &bytes]);
+            t2.remove_range(&mut bytes.transact_mut(), 1, 4); // 😀, by its bytes
+            t1.insert(&mut utf16.transact_mut(), 2, "Z"); // between its halves
+            exchange_updates(&[&utf16, &bytes]);
+            let txn = bytes.transact();
+            assert_eq!(t2.get_string(&txn), "aZb");
+            assert_eq!(t2.len(&txn), 3);
+        }
+    }
+
+    #[test]
     fn utf16_remove_low_surrogate_at_end() {
         let doc = utf16_doc(ClientID::new(1));
         let text = doc.get_or_insert_text("text");

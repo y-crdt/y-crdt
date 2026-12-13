@@ -631,10 +631,33 @@ impl ItemPtr {
         }
     }
 
-    pub(crate) fn splice(&mut self, offset: u32, encoding: OffsetKind) -> Option<Box<Item>> {
+    /// Splits this item at `offset`, given in `encoding` units, and returns its right part.
+    /// `counted_as` is how the item's parent counts its length.
+    pub(crate) fn splice(
+        &mut self,
+        offset: u32,
+        encoding: OffsetKind,
+        counted_as: OffsetKind,
+    ) -> Option<Box<Item>> {
         let self_ptr = self.clone();
         let item = self.deref_mut();
+        let utf8_before = item.content.len_utf8();
         let mut new = item.split_off(offset, encoding)?;
+        if counted_as == OffsetKind::Bytes
+            && item.parent_sub.is_none()
+            && item.is_countable()
+            && !item.is_deleted()
+        {
+            // Split between the two halves of a surrogate pair, a string's broken halves become
+            // U+FFFD, as in Yjs. That keeps its UTF-16 length but adds 2 bytes to its UTF-8 one,
+            // which a parent counting its length in bytes has to follow.
+            let utf8_after = item.content.len_utf8() + new.content.len_utf8();
+            if utf8_after > utf8_before {
+                if let TypePtr::Branch(mut parent) = item.parent {
+                    parent.content_len += utf8_after - utf8_before;
+                }
+            }
+        }
         new.left = Some(self_ptr);
         new.right = item.right.clone();
         let new_ptr = ItemPtr::from(&mut new);
