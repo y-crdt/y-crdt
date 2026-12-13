@@ -2038,6 +2038,56 @@ mod test {
     }
 
     #[test]
+    fn pending_update_retried_after_merged_update_with_skip() {
+        let a = Doc::with_client_id(1);
+        let b = Doc::with_client_id(2);
+        let set = |doc: &Doc, key: &str, value: &str| {
+            let mut txn = doc.transact_mut();
+            let map = txn.get_or_insert_map("m");
+            map.insert(&mut txn, key, value);
+            txn.encode_update_v1()
+        };
+        let apply = |doc: &Doc, update: &[u8]| {
+            let mut txn = doc.transact_mut();
+            txn.apply_update(Update::decode_v1(update).unwrap())
+                .unwrap();
+        };
+
+        let f0 = set(&a, "k", "v0"); // 1#0
+        apply(&b, &f0);
+        let f1 = set(&b, "k", "v1"); // 2#0, waits for 1#0
+        apply(&a, &f1);
+        let f2 = set(&a, "x", "v2"); // 1#1
+        let f3 = set(&a, "k", "v3"); // 1#2, waits for 2#0
+
+        // 1#0 and 1#2 with a skip over 1#1
+        let merged = Update::merge_updates([
+            Update::decode_v1(&f0).unwrap(),
+            Update::decode_v1(&f3).unwrap(),
+        ])
+        .encode_v1();
+
+        let d = Doc::with_client_id(3);
+        apply(&d, &f1);
+        apply(&d, &f2);
+        // brings 1#0, which 2#0 waits for, and 1#2, which waits for 2#0
+        apply(&d, &merged);
+
+        let txn = d.transact();
+        let m = txn.get_map("m").unwrap();
+        assert_eq!(
+            m.get(&txn, "k").map(|v| v.to_string(&txn)),
+            Some("v3".to_string())
+        );
+        assert_eq!(
+            m.get(&txn, "x").map(|v| v.to_string(&txn)),
+            Some("v2".to_string())
+        );
+        assert!(!txn.has_missing_updates());
+        assert_eq!(txn.state_vector(), a.transact().state_vector());
+    }
+
+    #[test]
     fn encoding_buffer_overflow_errors() {
         assert_matches!(
             Update::decode_v1(&vec![

@@ -937,8 +937,7 @@ impl<'a> BlockPicker<'a> {
         }
         // This update message causally depends on another update message that doesn't exist yet
         for item in self.stack.drain(..) {
-            // the rest of this client's blocks can't be applied either; removing the client from
-            // `store` tells the caller that nothing of it was integrated
+            // the rest of this client's blocks wait with it, in the pending update
             let client = *item.client();
             let mut blocks = self.store.clients.remove(&client).unwrap_or_default();
             blocks.push_front(item);
