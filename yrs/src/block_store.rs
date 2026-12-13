@@ -277,16 +277,26 @@ impl<'a> Iterator for ClientBlockListIter<'a> {
 /// Block store is a collection of all blocks known to a document owning instance of this type.
 /// Blocks are organized per client ID and contain a resizable list of all blocks inserted by that
 /// client.
-#[derive(Default)]
 pub(crate) struct BlockStore {
     clients: HashMap<ClientID, ClientBlockList, BuildHasherDefault<ClientHasher>>,
     pub(crate) skips: IdSet,
+    /// How the document counts the lengths of its sequences. Splitting a string can change its
+    /// length in bytes (see [ItemPtr::splice]).
+    offset_kind: OffsetKind,
 }
 
 pub(crate) type Iter<'a> = std::collections::hash_map::Iter<'a, ClientID, ClientBlockList>;
 pub(crate) type IterMut<'a> = std::collections::hash_map::IterMut<'a, ClientID, ClientBlockList>;
 
 impl BlockStore {
+    pub(crate) fn new(offset_kind: OffsetKind) -> Self {
+        BlockStore {
+            clients: HashMap::default(),
+            skips: IdSet::default(),
+            offset_kind,
+        }
+    }
+
     /// Checks if block store is empty. Empty block store doesn't contain any blocks, neither active
     /// nor tombstoned.
     pub fn is_empty(&self) -> bool {
@@ -463,7 +473,7 @@ impl BlockStore {
         let id = block.id().clone();
         let blocks = self.clients.get_mut(&id.client)?;
         let index = blocks.find_index(id.clock)?;
-        let mut right = block.splice(offset, encoding)?;
+        let mut right = block.splice(offset, encoding, self.offset_kind)?;
         let right_ptr = ItemPtr::from(&mut right);
         blocks.insert(index + 1, right.into());
 
