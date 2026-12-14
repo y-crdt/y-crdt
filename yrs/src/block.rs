@@ -1615,7 +1615,8 @@ impl SplittableString {
                     if remaining == 0 {
                         break;
                     }
-                    remaining -= c.len_utf8() as u32;
+                    // an offset inside a multi-byte character rounds up to the next boundary
+                    remaining = remaining.saturating_sub(c.len_utf8() as u32);
                     i += c.len_utf16() as u32;
                 }
                 i
@@ -2486,5 +2487,21 @@ mod test {
         let (a, b) = split_str(&s, 18, OffsetKind::Utf16);
         assert_eq!(a, "Zażółć gęślą jaźń\u{FFFD}");
         assert_eq!(b, "\u{FFFD}ありがとうございます");
+    }
+
+    #[test]
+    fn block_offset_inside_multibyte_char_rounds_up() {
+        use crate::{Doc, GetString, Text, Transact};
+        let s: SplittableString = "a😀b".into();
+        // byte 2 is inside the 4-byte emoji (bytes 1..5): rounds up to after it (3 UTF-16 units)
+        assert_eq!(s.block_offset(2, OffsetKind::Bytes), 3);
+
+        let doc = Doc::new();
+        let text = doc.get_or_insert_text("text");
+        text.insert(&mut doc.transact_mut(), 0, "a😀b");
+        text.insert(&mut doc.transact_mut(), 2, "X");
+        assert_eq!(text.get_string(&doc.transact()), "a😀Xb");
+        text.remove_range(&mut doc.transact_mut(), 2, 1);
+        assert_eq!(text.get_string(&doc.transact()), "a😀b");
     }
 }
