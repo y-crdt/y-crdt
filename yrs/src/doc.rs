@@ -1169,6 +1169,78 @@ mod test {
         assert_eq!(txt2.get_string(&d2.transact()), "h".to_string());
     }
 
+    /// Encodes `snapshot` from `doc` as a v1 and as a v2 update, decodes each and applies it
+    /// to a fresh document.
+    fn docs_from_snapshot(doc: &Doc, snapshot: &Snapshot) -> [Doc; 2] {
+        use crate::updates::encoder::EncoderV2;
+        let mut v1 = EncoderV1::new();
+        doc.transact()
+            .encode_state_from_snapshot(snapshot, &mut v1)
+            .unwrap();
+        let mut v2 = EncoderV2::new();
+        doc.transact()
+            .encode_state_from_snapshot(snapshot, &mut v2)
+            .unwrap();
+        [
+            Update::decode_v1(&v1.to_vec()).unwrap(),
+            Update::decode_v2(&v2.to_vec()).unwrap(),
+        ]
+        .map(|update| {
+            let restored = Doc::with_client_id(2);
+            restored.transact_mut().apply_update(update).unwrap();
+            restored
+        })
+    }
+
+    #[test]
+    fn snapshot_clock_inside_array_block_with_right_origin() {
+        // https://github.com/y-crdt/y-crdt/issues/696
+        let doc = Doc::with_options(Options {
+            client_id: ClientID::new(1),
+            skip_gc: true,
+            ..Options::default()
+        });
+        let array = doc.get_or_insert_array("array");
+        array.insert(&mut doc.transact_mut(), 0, 1); // 1#0
+        array.insert(&mut doc.transact_mut(), 0, 2); // 1#1, right origin 1#0
+        let snapshot = doc.transact().snapshot();
+        assert_eq!(array.to_json(&doc.transact()), Any::from(vec![2, 1]));
+        // 1#2 has origin 1#1 and right origin 1#0, so it merges into the block of 1#1
+        // and the snapshot clock now falls inside that block.
+        array.insert(&mut doc.transact_mut(), 1, 3);
+
+        for restored in docs_from_snapshot(&doc, &snapshot) {
+            let array = restored.get_or_insert_array("array");
+            assert_eq!(array.to_json(&restored.transact()), Any::from(vec![2, 1]));
+            assert_eq!(restored.transact().state_vector(), snapshot.state_map);
+        }
+    }
+
+    #[test]
+    fn snapshot_clock_inside_text_block_with_right_origin() {
+        // https://github.com/y-crdt/y-crdt/issues/696
+        for (first, at, expected) in [("X", 1, "Xabc"), ("XZ", 2, "XZabc")] {
+            let doc = Doc::with_options(Options {
+                client_id: ClientID::new(1),
+                skip_gc: true,
+                ..Options::default()
+            });
+            let txt = doc.get_or_insert_text("text");
+            txt.insert(&mut doc.transact_mut(), 0, "abc");
+            txt.insert(&mut doc.transact_mut(), 0, first); // right origin 1#0
+            let snapshot = doc.transact().snapshot();
+            assert_eq!(txt.get_string(&doc.transact()), expected);
+            // Merges into the block of `first`, so the snapshot clock falls inside it.
+            txt.insert(&mut doc.transact_mut(), at, "Y");
+
+            for restored in docs_from_snapshot(&doc, &snapshot) {
+                let txt = restored.get_or_insert_text("text");
+                assert_eq!(txt.get_string(&restored.transact()), expected);
+                assert_eq!(restored.transact().state_vector(), snapshot.state_map);
+            }
+        }
+    }
+
     #[test]
     fn snapshot_non_splitting_text() {
         let mut options = Options::default();
