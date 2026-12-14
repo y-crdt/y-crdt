@@ -1212,31 +1212,45 @@ mod test {
         for restored in docs_from_snapshot(&doc, &snapshot) {
             let array = restored.get_or_insert_array("array");
             assert_eq!(array.to_json(&restored.transact()), Any::from(vec![2, 1]));
-            assert_eq!(restored.transact().state_vector(), snapshot.state_map);
+            assert_eq!(
+                restored.transact().state_vector(),
+                StateVector::from_iter([(ClientID::new(1), 2)])
+            );
         }
     }
 
     #[test]
     fn snapshot_clock_inside_text_block_with_right_origin() {
         // https://github.com/y-crdt/y-crdt/issues/696
-        for (first, at, expected) in [("X", 1, "Xabc"), ("XZ", 2, "XZabc")] {
+        // (base, first, first_at, later_at, expected, clock): `first` is inserted into `base`,
+        // then the snapshot is taken, then "Y" at `later_at` merges into the block of `first`,
+        // so the snapshot clock falls inside that block.
+        for (base, first, first_at, later_at, expected, clock) in [
+            // The block of `first` has right origin 1#0 and no origin: one-unit and two-unit slices.
+            ("abc", "X", 0, 1, "Xabc", 4),
+            ("abc", "XZ", 0, 2, "XZabc", 5),
+            // The block of `first` has origin 1#0 ('a') and right origin 1#1 ('c').
+            ("ac", "X", 1, 2, "aXc", 3),
+        ] {
             let doc = Doc::with_options(Options {
                 client_id: ClientID::new(1),
                 skip_gc: true,
                 ..Options::default()
             });
             let txt = doc.get_or_insert_text("text");
-            txt.insert(&mut doc.transact_mut(), 0, "abc");
-            txt.insert(&mut doc.transact_mut(), 0, first); // right origin 1#0
+            txt.insert(&mut doc.transact_mut(), 0, base);
+            txt.insert(&mut doc.transact_mut(), first_at, first);
             let snapshot = doc.transact().snapshot();
             assert_eq!(txt.get_string(&doc.transact()), expected);
-            // Merges into the block of `first`, so the snapshot clock falls inside it.
-            txt.insert(&mut doc.transact_mut(), at, "Y");
+            txt.insert(&mut doc.transact_mut(), later_at, "Y");
 
             for restored in docs_from_snapshot(&doc, &snapshot) {
                 let txt = restored.get_or_insert_text("text");
                 assert_eq!(txt.get_string(&restored.transact()), expected);
-                assert_eq!(restored.transact().state_vector(), snapshot.state_map);
+                assert_eq!(
+                    restored.transact().state_vector(),
+                    StateVector::from_iter([(ClientID::new(1), clock)])
+                );
             }
         }
     }
