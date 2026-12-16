@@ -612,13 +612,12 @@ impl Doc {
     }
 
     /// Returns a mutable reference to a subdoc by guid.
-    #[allow(unused)]
-    pub(crate) fn subdoc_mut(&mut self, guid: &Uuid) -> Option<&mut Doc> {
+    pub fn subdoc_mut(&mut self, guid: &Uuid) -> Option<&mut Doc> {
         self.subdocs.get_mut(guid).map(Box::as_mut)
     }
 
     /// Returns a reference to a subdoc by guid.
-    pub(crate) fn subdoc(&self, guid: &Uuid) -> Option<&Doc> {
+    pub fn subdoc(&self, guid: &Uuid) -> Option<&Doc> {
         self.subdocs.get(guid).map(Box::as_ref)
     }
 
