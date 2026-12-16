@@ -1,15 +1,16 @@
-use crate::block::{ItemContent, ItemPtr};
-use crate::block_iter::BlockIter;
-use crate::branch::{Branch, BranchPtr};
-use crate::encoding::read::Error;
-use crate::updates::decoder::{Decode, Decoder};
-use crate::updates::encoder::{Encode, Encoder};
-use crate::{BranchID, ClientID, OffsetKind, ReadTxn, ID};
+use crate::Doc;
+use crate::block::ItemContent;
+use crate::block::ItemPtr;
+use crate::cursor::Cursor;
+use crate::formatter::{DefaultFormatter, DeltaFormatter, formatted_len};
+use crate::lib0::{Decode, Decoder, Encode, Encoder};
+use crate::node::NodePtr;
+use crate::{ClientID, DocHandle, ID, NodeID, NodeRef, Transaction};
 use serde::de::{MapAccess, Visitor};
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt::Formatter;
-use std::sync::Arc;
+use std::ops::Deref;
 
 /// A sticky index is based on the Yjs model and is not affected by document changes.
 /// E.g. If you place a sticky index before a certain character, it will always point to this character.
@@ -23,19 +24,19 @@ use std::sync::Arc;
 /// Example:
 ///
 /// ```rust
-/// use yrs::{Assoc, Doc, IndexedSequence, Text, Transact};
+/// use yrs::{Assoc, Doc};
 ///
-/// let doc = Doc::new();
-/// let txt = doc.get_or_insert_text("text");
+/// let mut doc = Doc::new();
 /// let mut txn = doc.transact_mut();
-/// txt.insert(&mut txn, 0, "abc"); // => 'abc'
+/// let mut txt = txn.node_mut("text").unwrap();
+/// txt.insert_text(0, "abc"); // => 'abc'
 ///
 /// // create position tracker (marked as . in the comments)
-/// let pos = txt.sticky_index(&mut txn, 2, Assoc::After).unwrap(); // => 'ab.c'
+/// let pos = txt.sticky_index(2, Assoc::After).unwrap(); // => 'ab.c'
 ///
 /// // modify text
-/// txt.insert(&mut txn, 1, "def"); // => 'adefb.c'
-/// txt.remove_range(&mut txn, 4, 1); // => 'adef.c'
+/// txt.insert_text(1, "def"); // => 'adefb.c'
+/// txt.remove(4, 1); // => 'adef.c'
 ///
 /// // get current offset index within the containing collection
 /// let a = pos.get_offset(&txn).unwrap();
@@ -57,20 +58,8 @@ impl StickyIndex {
         Self::new(IndexScope::Relative(id), assoc)
     }
 
-    pub fn from_type<T, B>(_txn: &T, branch: &B, assoc: Assoc) -> Self
-    where
-        T: ReadTxn,
-        B: AsRef<Branch>,
-    {
-        let branch = branch.as_ref();
-        if let Some(ptr) = branch.item {
-            let id = ptr.id().clone();
-            Self::new(IndexScope::Nested(id), assoc)
-        } else if let Some(name) = &branch.name {
-            Self::new(IndexScope::Root(name.clone()), assoc)
-        } else {
-            unreachable!()
-        }
+    pub fn from_type(node: NodeID, assoc: Assoc) -> Self {
+        Self::new(IndexScope::Absolute(node), assoc)
     }
 
     #[inline]
@@ -81,7 +70,7 @@ impl StickyIndex {
     /// Scope refers to root collection.
     #[inline]
     pub fn is_root(&self) -> bool {
-        if let IndexScope::Root(_) = &self.scope {
+        if let IndexScope::Absolute(NodeID::Root(_)) = &self.scope {
             true
         } else {
             false
@@ -91,7 +80,7 @@ impl StickyIndex {
     /// Scope refers to nested shared collection.
     #[inline]
     pub fn is_nested(&self) -> bool {
-        if let IndexScope::Nested(_) = &self.scope {
+        if let IndexScope::Absolute(NodeID::Nested(_)) = &self.scope {
             true
         } else {
             false
@@ -131,85 +120,101 @@ impl StickyIndex {
     /// # Examples
     ///
     /// ```rust
-    /// use yrs::{Assoc, Doc, IndexedSequence, Text, Transact};
+    /// use yrs::{Assoc, Doc};
     ///
-    /// let doc = Doc::new();
-    /// let text = doc.get_or_insert_text("text");
+    /// let mut doc = Doc::new();
     /// let mut txn = doc.transact_mut();
     ///
-    /// text.insert(&mut txn, 0, "hello world");
+    /// txn.node_mut("text").unwrap().insert_text(0, "hello world");
     ///
     /// const INDEX: u32 = 4;
     ///
     /// // set perma index at position before letter 'o' => "hell.o world"
-    /// let pos = text.sticky_index(&mut txn, INDEX, Assoc::After).unwrap();
+    /// let pos = txn.node("text").unwrap().sticky_index(INDEX, Assoc::After).unwrap();
     /// let off = pos.get_offset(&txn).unwrap();
     /// assert_eq!(off.index, INDEX);
     ///
     /// // perma index will maintain it's position before letter 'o' even if another update
     /// // shifted it's index inside of the text
-    /// text.insert(&mut txn, 1, "(see)"); // => "h(see)ell.o world" where . is perma index position
+    /// txn.node_mut("text").unwrap().insert_text(1, "(see)"); // => "h(see)ell.o world" where . is perma index position
     /// let off2 = pos.get_offset(&txn).unwrap();
     /// assert_ne!(off2.index, off.index); // offset index changed due to new insert above
     /// ```
-    pub fn get_offset<T: ReadTxn>(&self, txn: &T) -> Option<Offset> {
+    pub fn get_offset<D: DocHandle>(&self, txn: &Transaction<D>) -> Option<Offset> {
+        self.get_offset_fmt(txn, true, &DefaultFormatter)
+    }
+
+    /// Like [StickyIndex::get_offset], with the index counted in content formatted by `fmt`.
+    /// If `follow_undone_deletions` is set, the position follows content recreated by undo.
+    pub fn get_offset_fmt<D: DocHandle, F: DeltaFormatter>(
+        &self,
+        txn: &Transaction<D>,
+        follow_undone_deletions: bool,
+        fmt: &F,
+    ) -> Option<Offset> {
         let mut branch = None;
         let mut index = 0;
+        let doc = txn.doc();
+        let kind = doc.options.offset_kind;
 
         match &self.scope {
             IndexScope::Relative(right_id) => {
-                let store = txn.store();
-                if store.blocks.get_clock(&right_id.client) <= right_id.clock {
+                if doc.blocks.get_clock(&right_id.client) <= right_id.clock {
                     // type does not exist yet
                     return None;
                 }
-                let right = store.follow_redone(right_id);
+                let right = if follow_undone_deletions {
+                    doc.follow_redone(right_id)
+                } else {
+                    doc.blocks.get_item_clean_start(right_id)
+                };
                 if let Some(right) = right {
-                    if let Some(b) = right.ptr.parent.as_branch() {
+                    if let Some(b) = right.ptr.parent.as_node() {
                         branch = Some(b.clone());
-                        match b.item {
-                            Some(i) if i.is_deleted() => { /* do nothing */ }
-                            _ => {
-                                // adjust position based on left association if necessary
-                                let encoding = store.offset_kind;
-                                index = if right.is_deleted() || !right.is_countable() {
-                                    0
+                        // an index into a deleted type is meaningless - unless a formatter
+                        // still renders it
+                        let rendered = match b.item {
+                            Some(i) => !i.is_deleted() || formatted_len(fmt, &i, kind) > 0,
+                            None => true,
+                        };
+                        if rendered {
+                            // adjust position based on left association if necessary
+                            index = if formatted_len(fmt, &right.ptr, kind) == 0 {
+                                0
+                            } else {
+                                // `start` is a clock offset (UTF-16), map it onto the doc encoding
+                                let start = if self.assoc == Assoc::After {
+                                    right.start
                                 } else {
-                                    // `start` is a clock offset (UTF-16), map it onto the store encoding
-                                    let start = if self.assoc == Assoc::After {
-                                        right.start
-                                    } else {
-                                        right.start + 1
-                                    };
-                                    match &right.ptr.content {
-                                        ItemContent::String(s) => {
-                                            s.from_block_offset(start, encoding)
-                                        }
-                                        _ => start,
-                                    }
+                                    right.start + 1
                                 };
-                                let mut n = right.ptr.left;
-                                while let Some(item) = n.as_deref() {
-                                    if !item.is_deleted() && item.is_countable() {
-                                        index += item.content_len(encoding);
-                                    }
-                                    n = item.left;
+                                match &right.ptr.content {
+                                    ItemContent::String(s) => s.from_block_offset(start, kind),
+                                    _ => start,
                                 }
+                            };
+                            let mut n = right.ptr.left;
+                            while let Some(item) = n.as_deref() {
+                                index += formatted_len(fmt, item, kind);
+                                n = item.left;
                             }
                         }
                     }
                 }
             }
-            IndexScope::Nested(id) => {
-                let store = txn.store();
-                if store.blocks.get_clock(&id.client) <= id.clock {
+            IndexScope::Absolute(NodeID::Nested(id)) => {
+                if doc.blocks.get_clock(&id.client) <= id.clock {
                     // type does not exist yet
                     return None;
                 }
-                let item = store.follow_redone(id)?; // early return if item is GC'ed
-                if let ItemContent::Type(b) = &item.ptr.content {
+                let item = if follow_undone_deletions {
+                    doc.follow_redone(id)?
+                } else {
+                    doc.blocks.get_item_clean_start(id)?
+                }; // early return if item is GC'ed
+                if let ItemContent::Node(b) = &item.ptr.content {
                     // we don't need to materilized ItemContent::Type - they are always 1-length
-                    let ptr = BranchPtr::from(b.as_ref());
+                    let ptr = NodePtr::from(b.as_ref());
                     branch = Some(ptr);
                     index = if self.assoc == Assoc::After {
                         ptr.content_len
@@ -218,8 +223,8 @@ impl StickyIndex {
                     };
                 } // else - branch remains null
             }
-            IndexScope::Root(name) => {
-                branch = txn.store().get_type(name.clone());
+            IndexScope::Absolute(NodeID::Root(name)) => {
+                branch = txn.doc().get_type(name.clone());
                 if let Some(ptr) = branch.as_ref() {
                     index = if self.assoc == Assoc::After {
                         ptr.content_len
@@ -237,95 +242,66 @@ impl StickyIndex {
         }
     }
 
-    pub fn at<T: ReadTxn>(
-        txn: &T,
-        branch: BranchPtr,
+    pub fn at<D: DocHandle>(
+        txn: &Transaction<D>,
+        branch: NodePtr,
+        index: u32,
+        assoc: Assoc,
+    ) -> Option<Self> {
+        Self::at_fmt(txn, branch, index, assoc, &DefaultFormatter)
+    }
+
+    /// Like [StickyIndex::at], with `index` counted in content formatted by `fmt`.
+    pub fn at_fmt<D: DocHandle, F: DeltaFormatter>(
+        txn: &Transaction<D>,
+        branch: NodePtr,
         mut index: u32,
         assoc: Assoc,
+        fmt: &F,
     ) -> Option<Self> {
         if assoc == Assoc::Before {
             if index == 0 {
-                let context = IndexScope::from_branch(branch);
-                return Some(StickyIndex::new(context, assoc));
+                return Some(Self::new(IndexScope::Absolute(branch.id()), assoc));
             }
+            // Assoc::Before sticks to the element on the left side of the index
             index -= 1;
         }
-
-        let mut walker = BlockIter::new(branch);
-        if !walker.try_forward(txn, index) {
-            return None;
-        }
-        if walker.finished() {
-            if assoc == Assoc::Before {
-                let context = if let Some(ptr) = walker.next_item() {
-                    IndexScope::Relative(ptr.last_id())
-                } else {
-                    IndexScope::from_branch(branch)
-                };
-                Some(Self::new(context, assoc))
-            } else {
-                Some(Self::new(IndexScope::from_branch(branch), assoc))
-            }
-        } else {
-            let context = if let Some(ptr) = walker.next_item() {
-                let mut id = ptr.id().clone();
-                // `rel` is expressed in the store encoding, clocks are always UTF-16
-                let encoding = txn.store().offset_kind;
-                id.clock += match (encoding, &ptr.content) {
-                    (OffsetKind::Bytes, ItemContent::String(s)) => {
-                        // `Assoc::Before` stepped one byte back, which may land inside
-                        // a multi-byte character: snap to the start of that character
-                        let mut rel = walker.rel() as usize;
-                        while !s.as_str().is_char_boundary(rel) {
-                            rel -= 1;
-                        }
-                        s.block_offset(rel as u32, encoding)
-                    }
-                    _ => walker.rel(),
-                };
-                IndexScope::Relative(id)
-            } else {
-                IndexScope::from_branch(branch)
-            };
-            Some(Self::new(context, assoc))
-        }
-    }
-
-    pub(crate) fn within_range(&self, ptr: Option<ItemPtr>) -> bool {
-        if self.assoc == Assoc::Before {
-            return false;
-        } else if let Some(item) = ptr.as_deref() {
-            if let Some(ptr) = item.left {
-                if let Some(pos) = self.id() {
-                    return ptr.last_id() != *pos;
+        let mut cursor = Cursor::at(branch, txn.doc().options.offset_kind, fmt, index)?;
+        let context = match cursor.next_id() {
+            Some(mut id) => {
+                if assoc == Assoc::Before && cursor.index() > index {
+                    // `Assoc::Before` stepped one byte back and landed inside a multi-byte
+                    // character; the cursor rounded up past it, so stick to that character
+                    id.clock -= 1;
                 }
+                IndexScope::Relative(id)
             }
-            false
-        } else {
-            true
-        }
+            // like Yjs, an index at the end of a sequence is scoped to the type itself
+            None => IndexScope::Absolute(branch.id()),
+        };
+        Some(Self::new(context, assoc))
     }
 
-    pub(crate) fn get_item<T: ReadTxn>(&self, txn: &T) -> Option<ItemPtr> {
+    pub(crate) fn get_item(&self, doc: &Doc) -> Option<ItemPtr> {
         let branch = match &self.scope {
             IndexScope::Relative(id) => {
                 // position relative to existing block
-                let item = txn.store().blocks.get_item(id)?;
+                let item = doc.blocks.get_item(id)?;
                 return if self.assoc == Assoc::After && &item.last_id() == id {
                     item.right
                 } else {
                     Some(item)
                 };
             }
-            IndexScope::Nested(id) => {
+            IndexScope::Absolute(NodeID::Nested(id)) => {
                 // position at the beginning/end of a nested type
-                let item = txn.store().blocks.get_item(id)?;
-                item.as_branch()?
+                let item = doc.blocks.get_item(id)?;
+                item.as_node()?
             }
-            IndexScope::Root(name) => {
+            IndexScope::Absolute(NodeID::Root(name)) => {
                 // position at the beginning/end of a root type
-                let branch = txn.store().types.get(name.as_ref())?;
-                BranchPtr::from(branch)
+                let branch = doc.types.get(name.as_ref())?;
+                NodePtr::from(branch)
             }
         };
         match &self.assoc {
@@ -351,7 +327,7 @@ impl Encode for StickyIndex {
 }
 
 impl Decode for StickyIndex {
-    fn decode<D: Decoder>(decoder: &mut D) -> Result<Self, Error> {
+    fn decode<D: Decoder>(decoder: &mut D) -> Result<Self, crate::lib0::Error> {
         let context = IndexScope::decode(decoder)?;
         let assoc = Assoc::decode(decoder)?;
         Ok(Self::new(context, assoc))
@@ -366,8 +342,8 @@ impl Serialize for StickyIndex {
         let mut s = serializer.serialize_struct("StickyIndex", 2)?;
         match &self.scope {
             IndexScope::Relative(id) => s.serialize_field("item", id)?,
-            IndexScope::Nested(id) => s.serialize_field("type", id)?,
-            IndexScope::Root(name) => s.serialize_field("tname", name)?,
+            IndexScope::Absolute(NodeID::Nested(id)) => s.serialize_field("type", id)?,
+            IndexScope::Absolute(NodeID::Root(name)) => s.serialize_field("tname", name)?,
         }
         let assoc = self.assoc as i8;
         s.serialize_field("assoc", &assoc)?;
@@ -421,9 +397,9 @@ impl<'de> Deserialize<'de> for StickyIndex {
                 let scope = if let Some(id) = item {
                     IndexScope::Relative(id)
                 } else if let Some(name) = tname {
-                    IndexScope::Root(name)
+                    IndexScope::Absolute(NodeID::Root(name))
                 } else if let Some(id) = ttype {
-                    IndexScope::Nested(id)
+                    IndexScope::Absolute(NodeID::Nested(id))
                 } else {
                     return Err(serde::de::Error::missing_field("item"));
                 };
@@ -473,21 +449,9 @@ pub enum IndexScope {
     /// [StickyIndex] is relative to a given block [ID]. This happens whenever we set [StickyIndex]
     /// somewhere inside the non-empty shared collection.
     Relative(ID),
-    /// If a containing collection is a nested y-type, which is empty, this case allows us to
-    /// identify that nested type.
-    Nested(ID),
-    /// If a containing collection is a root-level y-type, which is empty, this case allows us to
-    /// identify that nested type.
-    Root(Arc<str>),
-}
-
-impl IndexScope {
-    pub fn from_branch(branch: BranchPtr) -> Self {
-        match branch.id() {
-            BranchID::Nested(id) => IndexScope::Nested(id),
-            BranchID::Root(name) => IndexScope::Root(name),
-        }
-    }
+    /// [StickyIndex] is bound to a specific collection. Usually used when index points
+    /// to the beginning or the end of that collection.
+    Absolute(NodeID),
 }
 
 impl Encode for IndexScope {
@@ -498,12 +462,12 @@ impl Encode for IndexScope {
                 encoder.write_var(id.client.get());
                 encoder.write_var(id.clock);
             }
-            IndexScope::Nested(id) => {
+            IndexScope::Absolute(NodeID::Nested(id)) => {
                 encoder.write_var(2);
                 encoder.write_var(id.client.get());
                 encoder.write_var(id.clock);
             }
-            IndexScope::Root(type_name) => {
+            IndexScope::Absolute(NodeID::Root(type_name)) => {
                 encoder.write_var(1);
                 encoder.write_string(&type_name);
             }
@@ -512,7 +476,7 @@ impl Encode for IndexScope {
 }
 
 impl Decode for IndexScope {
-    fn decode<D: Decoder>(decoder: &mut D) -> Result<Self, Error> {
+    fn decode<D: Decoder>(decoder: &mut D) -> Result<Self, crate::lib0::Error> {
         let tag: u8 = decoder.read_var()?;
         match tag {
             0 => {
@@ -522,14 +486,14 @@ impl Decode for IndexScope {
             }
             1 => {
                 let type_name = decoder.read_string()?;
-                Ok(IndexScope::Root(type_name.into()))
+                Ok(IndexScope::Absolute(NodeID::Root(type_name.into())))
             }
             2 => {
                 let client = ClientID::new(decoder.read_var::<u64>()?);
                 let clock = decoder.read_var()?;
-                Ok(IndexScope::Nested(ID::new(client, clock)))
+                Ok(IndexScope::Absolute(NodeID::Nested(ID::new(client, clock))))
             }
-            _ => Err(Error::UnexpectedValue),
+            _ => Err(crate::lib0::Error::UnexpectedValue),
         }
     }
 }
@@ -614,7 +578,7 @@ impl Encode for Assoc {
 }
 
 impl Decode for Assoc {
-    fn decode<D: Decoder>(decoder: &mut D) -> Result<Self, Error> {
+    fn decode<D: Decoder>(decoder: &mut D) -> Result<Self, crate::lib0::Error> {
         let tag: i8 = decoder.read_var()?;
         Ok(if tag >= 0 {
             Assoc::After
@@ -627,11 +591,15 @@ impl Decode for Assoc {
 /// Trait used to retrieve a [StickyIndex] corresponding to a given human-readable index.
 /// Unlike standard indexes [StickyIndex] enables to track the location inside of a shared
 /// y-types, even in the face of concurrent updates.
-pub trait IndexedSequence: AsRef<Branch> {
+impl<T, D> NodeRef<T>
+where
+    T: Deref<Target = Transaction<D>>,
+    D: DocHandle,
+{
     /// Returns a [StickyIndex] equivalent to a human-readable `index`.
     /// Returns `None` if `index` is beyond the length of current sequence.
-    fn sticky_index<T: ReadTxn>(&self, txn: &T, index: u32, assoc: Assoc) -> Option<StickyIndex> {
-        StickyIndex::at(txn, BranchPtr::from(self.as_ref()), index, assoc)
+    pub fn sticky_index(&self, index: u32, assoc: Assoc) -> Option<StickyIndex> {
+        StickyIndex::at(self.txn(), NodePtr::from(self.as_ref()), index, assoc)
     }
 }
 
@@ -640,7 +608,7 @@ pub trait IndexedSequence: AsRef<Branch> {
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
 pub struct Offset {
     /// Pointer to a collection type [Offset] refers to.
-    pub branch: BranchPtr,
+    pub branch: NodePtr,
     /// Human readable index corresponding to this [Offset].
     pub index: u32,
     /// Association type used by [StickyIndex] this structure was created from.
@@ -648,7 +616,7 @@ pub struct Offset {
 }
 
 impl Offset {
-    fn new(branch: BranchPtr, index: u32, assoc: Assoc) -> Self {
+    fn new(branch: NodePtr, index: u32, assoc: Assoc) -> Self {
         Offset {
             branch,
             index,
@@ -660,23 +628,20 @@ impl Offset {
 #[cfg(test)]
 mod test {
     use crate::block::ClientID;
+    use crate::lib0::{Decode, Encode};
     use crate::sticky_index::Assoc;
-    use crate::updates::decoder::Decode;
-    use crate::updates::encoder::Encode;
-    use crate::{
-        Doc, GetString, IndexScope, IndexedSequence, OffsetKind, Options, StickyIndex, Text,
-        TextRef, Transact, XmlElementPrelim, XmlFragment, XmlTextPrelim, ID,
-    };
+    use crate::{Delta, Doc, ID, IndexScope, NodeID, OffsetKind, Options, StickyIndex};
     use serde::{Deserialize, Serialize};
 
-    fn check_sticky_indexes(doc: &Doc, text: &TextRef) {
+    fn check_sticky_indexes(doc: &Doc, text: impl Into<NodeID>) {
         // test if all positions are encoded and restored correctly
-        let mut txn = doc.transact_mut();
-        let len = text.len(&txn);
+        let txn = doc.transact();
+        let text = txn.node(text).unwrap();
+        let len = text.len();
         for i in 0..=len {
             // for all types of associations..
             for assoc in [Assoc::After, Assoc::Before] {
-                let rel_pos = text.sticky_index(&mut txn, i, assoc).unwrap();
+                let rel_pos = text.sticky_index(i, assoc).unwrap();
                 let encoded = rel_pos.encode_v1();
                 let decoded = StickyIndex::decode_v1(&encoded).unwrap();
                 let abs_pos = decoded
@@ -690,88 +655,92 @@ mod test {
 
     #[test]
     fn sticky_index_case_1() {
-        let doc = Doc::with_client_id(1);
-        let txt = doc.get_or_insert_text("test");
+        let mut doc = Doc::with_client_id(1);
 
         {
             let mut txn = doc.transact_mut();
-            txt.insert(&mut txn, 0, "1");
-            txt.insert(&mut txn, 0, "abc");
-            txt.insert(&mut txn, 0, "z");
-            txt.insert(&mut txn, 0, "y");
-            txt.insert(&mut txn, 0, "x");
+            let mut txt = txn.node_mut("test").unwrap();
+            txt.insert_text(0, "1");
+            txt.insert_text(0, "abc");
+            txt.insert_text(0, "z");
+            txt.insert_text(0, "y");
+            txt.insert_text(0, "x");
         }
 
-        check_sticky_indexes(&doc, &txt);
+        check_sticky_indexes(&doc, "test");
     }
 
     #[test]
     fn sticky_index_case_2() {
-        let doc = Doc::with_client_id(1);
-        let txt = doc.get_or_insert_text("test");
-
-        txt.insert(&mut doc.transact_mut(), 0, "abc");
-        check_sticky_indexes(&doc, &txt);
+        let mut doc = Doc::with_client_id(1);
+        {
+            let mut txn = doc.transact_mut();
+            let mut txt = txn.node_mut("test").unwrap();
+            txt.insert_text(0, "abc");
+        }
+        check_sticky_indexes(&doc, "test");
     }
 
     #[test]
     fn sticky_index_case_3() {
-        let doc = Doc::with_client_id(1);
-        let txt = doc.get_or_insert_text("test");
+        let mut doc = Doc::with_client_id(1);
 
         {
             let mut txn = doc.transact_mut();
-            txt.insert(&mut txn, 0, "abc");
-            txt.insert(&mut txn, 0, "1");
-            txt.insert(&mut txn, 0, "xyz");
+            let mut txt = txn.node_mut("test").unwrap();
+            txt.insert_text(0, "abc");
+            txt.insert_text(0, "1");
+            txt.insert_text(0, "xyz");
         }
 
-        check_sticky_indexes(&doc, &txt);
+        check_sticky_indexes(&doc, "test");
     }
 
     #[test]
     fn sticky_index_case_4() {
-        let doc = Doc::with_client_id(1);
-        let txt = doc.get_or_insert_text("test");
-
-        txt.insert(&mut doc.transact_mut(), 0, "1");
-        check_sticky_indexes(&doc, &txt);
+        let mut doc = Doc::with_client_id(1);
+        {
+            let mut txn = doc.transact_mut();
+            let mut txt = txn.node_mut("test").unwrap();
+            txt.insert_text(0, "1");
+        }
+        check_sticky_indexes(&doc, "test");
     }
 
     #[test]
     fn sticky_index_case_5() {
-        let doc = Doc::with_client_id(1);
-        let txt = doc.get_or_insert_text("test");
+        let mut doc = Doc::with_client_id(1);
 
         {
             let mut txn = doc.transact_mut();
-            txt.insert(&mut txn, 0, "2");
-            txt.insert(&mut txn, 0, "1");
+            let mut txt = txn.node_mut("test").unwrap();
+            txt.insert_text(0, "2");
+            txt.insert_text(0, "1");
         }
 
-        check_sticky_indexes(&doc, &txt);
+        check_sticky_indexes(&doc, "test");
     }
 
     #[test]
     fn sticky_index_case_6() {
-        let doc = Doc::with_client_id(1);
-        let txt = doc.get_or_insert_text("test");
-        check_sticky_indexes(&doc, &txt);
+        let mut doc = Doc::with_client_id(1);
+        doc.transact_mut().node_mut("test").unwrap();
+        check_sticky_indexes(&doc, "test");
     }
 
     #[test]
     fn sticky_index_association_difference() {
-        let doc = Doc::with_client_id(1);
-        let txt = doc.get_or_insert_text("test");
+        let mut doc = Doc::with_client_id(1);
 
         let mut txn = doc.transact_mut();
-        txt.insert(&mut txn, 0, "2");
-        txt.insert(&mut txn, 0, "1");
+        let mut txt = txn.node_mut("test").unwrap();
+        txt.insert_text(0, "2");
+        txt.insert_text(0, "1");
 
-        let rpos_right = txt.sticky_index(&mut txn, 1, Assoc::After).unwrap();
-        let rpos_left = txt.sticky_index(&mut txn, 1, Assoc::Before).unwrap();
+        let rpos_right = txt.sticky_index(1, Assoc::After).unwrap();
+        let rpos_left = txt.sticky_index(1, Assoc::Before).unwrap();
 
-        txt.insert(&mut txn, 1, "x");
+        txt.insert_text(1, "x");
 
         let pos_right = rpos_right.get_offset(&txn).unwrap();
         let pos_left = rpos_left.get_offset(&txn).unwrap();
@@ -836,18 +805,25 @@ mod test {
     #[test]
     fn sticky_index_nested_type_scope_resolves_to_type_end_when_right_associated() {
         // example of tiptap published collaborative cursor at the end of line of text, which is represented as a nested type
-        let doc = Doc::with_client_id(1);
-        let fragment = doc.get_or_insert_xml_fragment("prosemirror");
+        let mut doc = Doc::with_client_id(1);
         let mut txn = doc.transact_mut();
-        let paragraph = fragment.insert(&mut txn, 0, XmlElementPrelim::empty("paragraph"));
-        let text = paragraph.insert(&mut txn, 0, XmlTextPrelim::new("hello"));
+        let mut fragment = txn.node_mut("prosemirror").unwrap();
+        let paragraph = fragment
+            .insert(0, Delta::with_name("paragraph"))
+            .node_id()
+            .unwrap();
+        let mut paragraph = txn.node_mut(paragraph).unwrap();
+        let text = paragraph
+            .insert(0, Delta::new().insert_text("hello"))
+            .node_id()
+            .unwrap();
 
-        let end = StickyIndex::from_type(&txn, &text, Assoc::After);
+        let end = StickyIndex::from_type(text.clone(), Assoc::After);
         let offset = end.get_offset(&txn).unwrap();
         assert_eq!(offset.index, 5);
 
         // the left-associated twin keeps pointing at the type's start
-        let start = StickyIndex::from_type(&txn, &text, Assoc::Before);
+        let start = StickyIndex::from_type(text, Assoc::Before);
         let offset = start.get_offset(&txn).unwrap();
         assert_eq!(offset.index, 0);
 
@@ -861,43 +837,63 @@ mod test {
 
     #[test]
     fn sticky_index_at_type_end_follows_appended_content_when_right_associated() {
-        let doc = Doc::with_client_id(1);
-        let text = doc.get_or_insert_text("text");
-        let fragment = doc.get_or_insert_xml_fragment("prosemirror");
+        let mut doc = Doc::with_client_id(1);
         let mut txn = doc.transact_mut();
-        text.insert(&mut txn, 0, "abc");
-        let paragraph = fragment.insert(&mut txn, 0, XmlElementPrelim::empty("paragraph"));
-        let nested = paragraph.insert(&mut txn, 0, XmlTextPrelim::new("hello"));
+        txn.node_mut("text").unwrap().insert_text(0, "abc");
+        let paragraph = txn
+            .node_mut("prosemirror")
+            .unwrap()
+            .insert(0, Delta::with_name("paragraph"))
+            .node_id()
+            .unwrap();
+        let nested = txn
+            .node_mut(paragraph)
+            .unwrap()
+            .insert(0, Delta::new().insert_text("hello"))
+            .node_id()
+            .unwrap();
 
         // like Yjs, an index at the end is scoped to the type rather than to an item
-        let root_end = text.sticky_index(&txn, 3, Assoc::After).unwrap();
-        let nested_end = nested.sticky_index(&txn, 5, Assoc::After).unwrap();
-        assert_eq!(root_end, StickyIndex::from_type(&txn, &text, Assoc::After));
+        let root_end = txn
+            .node("text")
+            .unwrap()
+            .sticky_index(3, Assoc::After)
+            .unwrap();
+        let nested_end = txn
+            .node(nested.clone())
+            .unwrap()
+            .sticky_index(5, Assoc::After)
+            .unwrap();
+        assert_eq!(
+            root_end,
+            StickyIndex::from_type("text".into(), Assoc::After)
+        );
         assert_eq!(
             nested_end,
-            StickyIndex::from_type(&txn, &nested, Assoc::After)
+            StickyIndex::from_type(nested.clone(), Assoc::After)
         );
 
-        text.insert(&mut txn, 3, "d");
-        nested.insert(&mut txn, 5, "!");
+        txn.node_mut("text").unwrap().insert_text(3, "d");
+        txn.node_mut(nested).unwrap().insert_text(5, "!");
         assert_eq!(root_end.get_offset(&txn).unwrap().index, 4);
         assert_eq!(nested_end.get_offset(&txn).unwrap().index, 6);
     }
+
     #[test]
     fn sticky_index_round_trip_with_byte_offsets() {
-        let doc = Doc::with_options(Options {
+        let mut doc = Doc::with_options(Options {
             offset_kind: OffsetKind::Bytes,
             ..Options::default()
         });
-        let text = doc.get_or_insert_text("text");
         let mut txn = doc.transact_mut();
-        text.insert(&mut txn, 0, "déjà vu"); // é and à are 2 bytes each
-        text.insert(&mut txn, 9, "!"); // a second item after the first
-        let s = text.get_string(&txn);
+        let mut text = txn.node_mut("text").unwrap();
+        text.insert_text(0, "déjà vu"); // é and à are 2 bytes each
+        text.insert_text(9, "!"); // a second item after the first
+        let s = text.to_string();
 
-        let mut sticky_index_roundtrip = |i: u32, assoc: Assoc| {
-            text.sticky_index(&mut txn, i, assoc)
-                .and_then(|pos| pos.get_offset(&txn))
+        let sticky_index_roundtrip = |i: u32, assoc: Assoc| {
+            text.sticky_index(i, assoc)
+                .and_then(|pos| pos.get_offset(text.txn()))
                 .map(|offset| offset.index)
         };
 

@@ -1,7 +1,6 @@
-use crate::block::{ItemContent, ItemPtr};
+use crate::block::ItemPtr;
 use crate::slice::ItemSlice;
-use crate::{Assoc, Out, ReadTxn, StickyIndex};
-use smallvec::{smallvec, SmallVec};
+use crate::{Assoc, DocHandle, Out, StickyIndex, Transaction};
 use std::ops::Deref;
 
 pub(crate) trait BlockIterator: Iterator<Item = ItemPtr> + Sized {
@@ -81,11 +80,11 @@ impl IntoIterator for ItemPtr {
 /// Iterator equivalent that can be supplied with transaction when iteration step may need it.
 pub trait TxnIterator {
     type Item;
-    fn next<T: ReadTxn>(&mut self, txn: &T) -> Option<Self::Item>;
+    fn next<D: DocHandle>(&mut self, txn: &Transaction<D>) -> Option<Self::Item>;
 
-    fn collect<T, B>(&mut self, txn: &T) -> B
+    fn collect<D, B>(&mut self, txn: &Transaction<D>) -> B
     where
-        T: ReadTxn,
+        D: DocHandle,
         B: Default + Extend<Self::Item>,
     {
         let mut buf = B::default();
@@ -98,7 +97,7 @@ pub trait TxnIterator {
 
 /// DoubleEndedIterator equivalent that can be supplied with transaction when iteration step may need it.
 pub trait TxnDoubleEndedIterator: TxnIterator {
-    fn next_back<T: ReadTxn>(&mut self, txn: &T) -> Option<Self::Item>;
+    fn next_back<D: DocHandle>(&mut self, txn: &Transaction<D>) -> Option<Self::Item>;
 }
 
 /// Iterator over a slice of a continuous sequence of blocks.
@@ -282,25 +281,25 @@ where
     }
 }
 
-#[derive(Debug)]
-pub struct AsIter<'a, T, I> {
-    txn: &'a T,
+pub struct AsIter<'a, D: DocHandle, I> {
+    #[allow(dead_code)]
+    txn: &'a Transaction<D>,
     iter: I,
 }
 
-impl<'a, T, I> AsIter<'a, T, I>
+impl<'a, D, I> AsIter<'a, D, I>
 where
-    T: ReadTxn,
+    D: DocHandle,
     I: Iterator,
 {
-    pub fn new(iter: I, txn: &'a T) -> Self {
+    pub fn new(iter: I, txn: &'a Transaction<D>) -> Self {
         AsIter { txn, iter }
     }
 }
 
-impl<'a, T, I> Iterator for AsIter<'a, T, I>
+impl<'a, D, I> Iterator for AsIter<'a, D, I>
 where
-    T: ReadTxn,
+    D: DocHandle,
     I: Iterator,
 {
     type Item = I::Item;
@@ -313,20 +312,19 @@ where
 #[cfg(test)]
 mod test {
     use crate::block::ClientID;
-    use crate::iter::{BlockIterator, BlockSliceIterator, IntoBlockIter, TxnIterator};
-    use crate::test_utils::exchange_updates;
-    use crate::{Array, Assoc, Doc, StickyIndex, Transact, ID};
+    use crate::iter::{BlockIterator, BlockSliceIterator, IntoBlockIter};
+    use crate::{Assoc, Doc, ID, StickyIndex};
 
     #[test]
     fn range_bounded() {
-        let doc = Doc::with_client_id(1);
-        let array = doc.get_or_insert_array("array");
+        let mut doc = Doc::with_client_id(1);
+        let mut txn = doc.transact_mut();
+        let mut array = txn.node_mut("array").unwrap();
 
-        array.insert_range(&mut doc.transact_mut(), 0, [2, 3, 4]);
-        array.insert_range(&mut doc.transact_mut(), 0, [1]);
-        array.insert_range(&mut doc.transact_mut(), 4, [5, 6]);
+        array.insert_range(0, [2, 3, 4]);
+        array.insert_range(0, [1]);
+        array.insert_range(4, [5, 6]);
 
-        let txn = doc.transact();
         let from = StickyIndex::from_id(ID::new(ClientID::new(1), 1), Assoc::Before);
         let to = StickyIndex::from_id(ID::new(ClientID::new(1), 4), Assoc::After);
         let res: Vec<_> = array
@@ -341,14 +339,18 @@ mod test {
 
     #[test]
     fn range_left_exclusive() {
-        let doc = Doc::with_client_id(1);
-        let array = doc.get_or_insert_array("array");
+        let mut doc = Doc::with_client_id(1);
+        {
+            let mut txn = doc.transact_mut();
+            let mut array = txn.node_mut("array").unwrap();
 
-        array.insert_range(&mut doc.transact_mut(), 0, [2, 3, 4]);
-        array.insert_range(&mut doc.transact_mut(), 0, [1]);
-        array.insert_range(&mut doc.transact_mut(), 4, [5, 6]);
+            array.insert_range(0, [2, 3, 4]);
+            array.insert_range(0, [1]);
+            array.insert_range(4, [5, 6]);
+        }
 
         let txn = doc.transact();
+        let array = txn.node("array").unwrap();
         let from = StickyIndex::from_id(ID::new(ClientID::new(1), 1), Assoc::After);
         let to = StickyIndex::from_id(ID::new(ClientID::new(1), 4), Assoc::After);
         let res: Vec<_> = array
@@ -363,14 +365,18 @@ mod test {
 
     #[test]
     fn range_left_exclusive_2() {
-        let doc = Doc::with_client_id(1);
-        let array = doc.get_or_insert_array("array");
+        let mut doc = Doc::with_client_id(1);
+        {
+            let mut txn = doc.transact_mut();
+            let mut array = txn.node_mut("array").unwrap();
 
-        array.insert_range(&mut doc.transact_mut(), 0, [2, 3, 4]);
-        array.insert_range(&mut doc.transact_mut(), 0, [1]);
-        array.insert_range(&mut doc.transact_mut(), 4, [5, 6]);
+            array.insert_range(0, [2, 3, 4]);
+            array.insert_range(0, [1]);
+            array.insert_range(4, [5, 6]);
+        }
 
         let txn = doc.transact();
+        let array = txn.node("array").unwrap();
         let from = StickyIndex::from_id(ID::new(ClientID::new(1), 2), Assoc::After);
         let to = StickyIndex::from_id(ID::new(ClientID::new(1), 4), Assoc::After);
         let res: Vec<_> = array
@@ -385,14 +391,18 @@ mod test {
 
     #[test]
     fn range_right_exclusive() {
-        let doc = Doc::with_client_id(1);
-        let array = doc.get_or_insert_array("array");
+        let mut doc = Doc::with_client_id(1);
+        {
+            let mut txn = doc.transact_mut();
+            let mut array = txn.node_mut("array").unwrap();
 
-        array.insert_range(&mut doc.transact_mut(), 0, [2, 3, 4]);
-        array.insert_range(&mut doc.transact_mut(), 0, [1]);
-        array.insert_range(&mut doc.transact_mut(), 4, [5, 6]);
+            array.insert_range(0, [2, 3, 4]);
+            array.insert_range(0, [1]);
+            array.insert_range(4, [5, 6]);
+        }
 
         let txn = doc.transact();
+        let array = txn.node("array").unwrap();
         let from = StickyIndex::from_id(ID::new(ClientID::new(1), 1), Assoc::Before);
         let to = StickyIndex::from_id(ID::new(ClientID::new(1), 5), Assoc::Before);
         let res: Vec<_> = array
@@ -407,14 +417,18 @@ mod test {
 
     #[test]
     fn range_right_exclusive_2() {
-        let doc = Doc::with_client_id(1);
-        let array = doc.get_or_insert_array("array");
+        let mut doc = Doc::with_client_id(1);
+        {
+            let mut txn = doc.transact_mut();
+            let mut array = txn.node_mut("array").unwrap();
 
-        array.insert_range(&mut doc.transact_mut(), 0, [2, 3, 4]);
-        array.insert_range(&mut doc.transact_mut(), 0, [1]);
-        array.insert_range(&mut doc.transact_mut(), 4, [5, 6]);
+            array.insert_range(0, [2, 3, 4]);
+            array.insert_range(0, [1]);
+            array.insert_range(4, [5, 6]);
+        }
 
         let txn = doc.transact();
+        let array = txn.node("array").unwrap();
         let from = StickyIndex::from_id(ID::new(ClientID::new(1), 1), Assoc::Before);
         let to = StickyIndex::from_id(ID::new(ClientID::new(1), 4), Assoc::Before);
         let res: Vec<_> = array
@@ -429,16 +443,20 @@ mod test {
 
     #[test]
     fn range_unbounded() {
-        let doc = Doc::with_client_id(1);
-        let array = doc.get_or_insert_array("array");
+        let mut doc = Doc::with_client_id(1);
+        {
+            let mut txn = doc.transact_mut();
+            let mut array = txn.node_mut("array").unwrap();
 
-        array.insert_range(&mut doc.transact_mut(), 0, [2, 3, 4]);
-        array.insert_range(&mut doc.transact_mut(), 0, [1]);
-        array.insert_range(&mut doc.transact_mut(), 4, [5, 6]);
+            array.insert_range(0, [2, 3, 4]);
+            array.insert_range(0, [1]);
+            array.insert_range(4, [5, 6]);
+        }
 
         let txn = doc.transact();
-        let from = StickyIndex::from_type(&txn, &array, Assoc::Before);
-        let to = StickyIndex::from_type(&txn, &array, Assoc::After);
+        let from = StickyIndex::from_type("array".into(), Assoc::Before);
+        let to = StickyIndex::from_type("array".into(), Assoc::After);
+        let array = txn.node("array").unwrap();
         let res: Vec<_> = array
             .as_ref()
             .start
@@ -454,16 +472,20 @@ mod test {
 
     #[test]
     fn range_left_unbounded() {
-        let doc = Doc::with_client_id(1);
-        let array = doc.get_or_insert_array("array");
+        let mut doc = Doc::with_client_id(1);
+        {
+            let mut txn = doc.transact_mut();
+            let mut array = txn.node_mut("array").unwrap();
 
-        array.insert_range(&mut doc.transact_mut(), 0, [2, 3, 4]);
-        array.insert_range(&mut doc.transact_mut(), 0, [1]);
-        array.insert_range(&mut doc.transact_mut(), 4, [5, 6]);
+            array.insert_range(0, [2, 3, 4]);
+            array.insert_range(0, [1]);
+            array.insert_range(4, [5, 6]);
+        }
 
         let txn = doc.transact();
-        let from = StickyIndex::from_type(&txn, &array, Assoc::Before);
+        let from = StickyIndex::from_type("array".into(), Assoc::Before);
         let to = StickyIndex::from_id(ID::new(ClientID::new(1), 2), Assoc::After);
+        let array = txn.node("array").unwrap();
         let res: Vec<_> = array
             .as_ref()
             .start
@@ -476,16 +498,20 @@ mod test {
 
     #[test]
     fn range_right_unbounded() {
-        let doc = Doc::with_client_id(1);
-        let array = doc.get_or_insert_array("array");
+        let mut doc = Doc::with_client_id(1);
+        {
+            let mut txn = doc.transact_mut();
+            let mut array = txn.node_mut("array").unwrap();
 
-        array.insert_range(&mut doc.transact_mut(), 0, [2, 3, 4]);
-        array.insert_range(&mut doc.transact_mut(), 0, [1]);
-        array.insert_range(&mut doc.transact_mut(), 4, [5, 6]);
+            array.insert_range(0, [2, 3, 4]);
+            array.insert_range(0, [1]);
+            array.insert_range(4, [5, 6]);
+        }
 
         let txn = doc.transact();
         let from = StickyIndex::from_id(ID::new(ClientID::new(1), 2), Assoc::Before);
-        let to = StickyIndex::from_type(&txn, &array, Assoc::After);
+        let to = StickyIndex::from_type("array".into(), Assoc::After);
+        let array = txn.node("array").unwrap();
         let res: Vec<_> = array
             .as_ref()
             .start
@@ -498,16 +524,20 @@ mod test {
 
     #[test]
     fn range_single_slice() {
-        let doc = Doc::with_client_id(1);
-        let array = doc.get_or_insert_array("array");
+        let mut doc = Doc::with_client_id(1);
+        {
+            let mut txn = doc.transact_mut();
+            let mut array = txn.node_mut("array").unwrap();
 
-        array.insert_range(&mut doc.transact_mut(), 0, [2, 3, 4]);
-        array.insert_range(&mut doc.transact_mut(), 0, [1]);
-        array.insert_range(&mut doc.transact_mut(), 4, [5, 6]);
+            array.insert_range(0, [2, 3, 4]);
+            array.insert_range(0, [1]);
+            array.insert_range(4, [5, 6]);
+        }
 
-        let txn = doc.transact();
         let from = StickyIndex::from_id(ID::new(ClientID::new(1), 1), Assoc::Before);
         let to = StickyIndex::from_id(ID::new(ClientID::new(1), 1), Assoc::After);
+        let txn = doc.transact();
+        let array = txn.node("array").unwrap();
         let res: Vec<_> = array
             .as_ref()
             .start

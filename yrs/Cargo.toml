@@ -1,32 +1,28 @@
 [package]
 name = "yrs"
-version = "0.28.2"
+version = "0.30.0"
 description = "High performance implementation of the Yjs CRDT"
 license = "MIT"
 authors = ["Kevin Jahns <kevin.jahns@pm.me>", "Bartosz Sypytkowski <b.sypytkowski@gmail.com>"]
 keywords = ["crdt", "yrs"]
-edition = "2018"
-homepage = "https://github.com/y-crdt/y-crdt/"
+edition = "2024"
+autotests = false
 repository = "https://github.com/y-crdt/y-crdt/"
 readme = "./README.md"
 
 [features]
 default = []
 weak = []
-sync = []
 small-client = []
+loud-report = []
 
 [dependencies]
 thiserror = "2"
 fastrand = { version = "2", features = ["js"] }
 smallstr = { version = "0.3", features = ["union"] }
 smallvec = { version = "1.16", features = ["union", "const_generics", "const_new"] }
-async-lock = "3.4"
-async-trait = "0.1"
-arc-swap = "1.9"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
-dashmap = "6.2"
 
 [dev-dependencies]
 criterion = "0.8"
@@ -34,8 +30,13 @@ flate2 = "1"
 ropey = "1.6.0"
 proptest = "1.11"
 proptest-derive = "0.8.0"
+rand = "0.8.5"
 assert_matches2 = "0.1"
 uuid = "1.26"
+
+[[test]]
+name = "lib"
+path = "tests/lib.rs"
 
 [[bench]]
 name = "benches"
@@ -43,6 +44,14 @@ harness = false
 
 [[bench]]
 name = "id_set"
+harness = false
+
+[[bench]]
+name = "serialization"
+harness = false
+
+[[bench]]
+name = "formatter"
 harness = false
 
 [[bench]]

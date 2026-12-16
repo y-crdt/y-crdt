@@ -1,397 +1,116 @@
-import {exchangeUpdates} from './testHelper.js' // eslint-disable-line
-
 import * as Y from 'ywasm'
 import * as t from 'lib0/testing'
-import {YXmlElement} from "ywasm";
+import { init, compare } from './testHelper.js'
 
 /**
  * @param {t.TestCase} tc
  */
-export const testInsert = tc => {
-    const d1 = new Y.YDoc()
-    const root = d1.getXmlFragment('test')
-    d1.transact(txn => {
-        root.push(new Y.YXmlElement('p', {}, [
-            new Y.YXmlText('hello')
-        ]), txn)
-        root.push(new Y.YXmlText('world'), txn)
-    })
-
-    const s = root.toString()
-
-    t.compareStrings(s, '<p>hello</p>world')
+export const testSetProperty = tc => {
+  const { testConnector, users, xml0, xml1 } = init(tc, { users: 2 })
+  xml0.setAttr('height', '10')
+  t.assert(xml0.getAttr('height') === '10')
+  testConnector.flushAllMessages()
+  t.assert(xml1.getAttr('height') === '10')
+  compare(users)
 }
 
 /**
  * @param {t.TestCase} tc
  */
-export const testAttributes = tc => {
-    const d1 = new Y.YDoc()
-    const root = d1.getXmlFragment('test')
-    const xml = new Y.YXmlElement('div', {}, [])
-    root.push(xml)
-    let actual = d1.transact(txn => {
-        xml.setAttribute('key1', 'value1', txn)
-        xml.setAttribute('key2', 'value2', txn)
-
-        let obj = {}
-        let attrs = xml.attributes(txn);
-        for (let key in attrs) {
-            // we test iterator here
-            obj[key] = attrs[key]
-        }
-        return obj
-    });
-
-    t.compareObjects(actual, {
-        key1: 'value1',
-        key2: 'value2'
-    })
-
-    actual = d1.transact(txn => {
-        xml.removeAttribute('key1', txn)
-        return {
-            key1: xml.getAttribute('key1', txn),
-            key2: xml.getAttribute('key2', txn)
-        }
-    })
-
-    t.compareObjects(actual, {
-        key1: undefined,
-        key2: 'value2'
-    })
-}
-
-export const testAttributesAny = tc => {
-    const d1 = new Y.YDoc()
-    const root = d1.getXmlFragment('test')
-    const xml = new Y.YXmlElement('div', {}, [])
-    root.push(xml)
-    let actual = d1.transact(txn => {
-        xml.setAttribute('key1', true, txn)
-        xml.setAttribute('key2', 42, txn)
-        xml.setAttribute('key3', null, txn)
-
-        let obj = {}
-        let attrs = xml.attributes(txn);
-        for (let key in attrs) {
-            // we test iterator here
-            obj[key] = attrs[key]
-        }
-        return obj
-    });
-
-    t.compareObjects(actual, {
-        key1: true,
-        key2: 42,
-        key3: null
-    })
-
-    actual = d1.transact(txn => {
-        xml.removeAttribute('key1', txn)
-        return {
-            key1: xml.getAttribute('key1', txn),
-            key2: xml.getAttribute('key2', txn),
-            key3: xml.getAttribute('key3', txn)
-        }
-    })
-
-    t.compareObjects(actual, {
-        key1: undefined,
-        key2: 42,
-        key3: null
-    })
-}
-
-export const testAttributesPrelim = tc => {
-    const d1 = new Y.YDoc()
-    const root = d1.getXmlFragment('test')
-
-    let xml
-    let actual = d1.transact(txn => {
-        xml  = new Y.YXmlElement('div', {}, [])
-        xml.setAttribute('key1', true, txn)
-        xml.setAttribute('key2', 42, txn)
-        xml.setAttribute('key3', null, txn)
-
-        root.push(xml, txn)
-
-        let obj = {}
-        let attrs = xml.attributes(txn);
-        for (let key in attrs) {
-            // we test iterator here
-            obj[key] = attrs[key]
-        }
-        return obj
-    });
-
-    t.compareObjects(actual, {
-        key1: true,
-        key2: 42,
-        key3: null
-    })
-
-    actual = d1.transact(txn => {
-        xml.removeAttribute('key1', txn)
-        return {
-            key1: xml.getAttribute('key1', txn),
-            key2: xml.getAttribute('key2', txn),
-            key3: xml.getAttribute('key3', txn)
-        }
-    })
-
-    t.compareObjects(actual, {
-        key1: undefined,
-        key2: 42,
-        key3: null
-    })
-}
-
-export const testAttributesCtor = tc => {
-    const d1 = new Y.YDoc()
-    const root = d1.getXmlFragment('test')
-    const xml = new Y.YXmlElement('div', { "key1": false}, [])
-    root.push(xml)
-
-    let attrs = xml.attributes();
-    let obj = {}
-    for (let key in attrs) {
-        // we test iterator here
-        obj[key] = attrs[key]
-    }
-
-    t.compareObjects(attrs, {
-        key1: false,
-    })
+export const testHasProperty = tc => {
+  const { testConnector, users, xml0, xml1 } = init(tc, { users: 2 })
+  xml0.setAttr('height', '10')
+  t.assert(xml0.hasAttr('height'))
+  testConnector.flushAllMessages()
+  t.assert(xml1.hasAttr('height'))
+  xml0.deleteAttr('height')
+  t.assert(!xml0.hasAttr('height'))
+  testConnector.flushAllMessages()
+  t.assert(!xml1.hasAttr('height'))
+  compare(users)
 }
 
 /**
- * @param {t.TestCase} tc
+ * @param {t.TestCase} _tc
  */
-export const testSiblings = tc => {
-    const d1 = new Y.YDoc()
-    const root = d1.getXmlFragment('test')
-    const first = d1.transact(txn => {
-        const a = new Y.YXmlElement('p', {}, [
-            new Y.YXmlText('hello')
-        ])
-        root.push(a, txn)
-        root.push(new Y.YXmlText('world'), txn)
-
-        return a
-    })
-
-    t.compare(first.prevSibling(), undefined)
-
-    let second = first.nextSibling()
-    let s = second.toString()
-    t.compare(s, 'world')
-    t.compare(second.nextSibling(), undefined)
-
-    let actual = second.prevSibling().toString()
-    let expected = first.toString()
-    t.compare(actual, expected)
+export const testYtextAttributes = _tc => {
+  const ytext = new Y.Doc().get('')
+  ytext.observe(event => {
+    t.assert(event.delta.attrs.test?.type === 'insert')
+  })
+  ytext.setAttr('test', 42)
+  t.compare(ytext.getAttr('test'), 42)
+  t.compare(ytext.getAttrs(), { test: 42 })
 }
 
 /**
- * @param {t.TestCase} tc
+ * @param {t.TestCase} _tc
  */
-export const testTreeWalker = tc => {
-    const d1 = new Y.YDoc()
-    const root = d1.getXmlFragment('test')
-    d1.transact(txn => {
-        root.push(new Y.YXmlElement('p', {}, [
-            new Y.YXmlText('hello')
-        ]), txn)
-        root.push(new Y.YXmlText('world'), txn)
-    })
+export const testSiblings = _tc => {
+  const yxml = new Y.Doc().get()
+  const first = new Y.Node()
+  const second = new Y.Node('p')
+  yxml.insert(0, [first, second])
+  t.assert(first.parent === yxml)
+  t.assert(yxml.parent === null)
+}
 
-    const actual = []
-    d1.transact(txn => {
-        for (let child of root.treeWalker(txn)) {
-            let str = child.toString(txn)
-            actual.push(str)
-        }
-    })
+/**
+ * @param {t.TestCase} _tc
+ */
+export const testClone = _tc => {
+  const ydoc = new Y.Doc()
+  const yxml = ydoc.get()
+  const first = new Y.Node('text')
+  const second = new Y.Node('p')
+  const third = new Y.Node('p')
+  yxml.push([first, second, third])
+  t.compareArrays(yxml.toArray(), [first, second, third])
+  const cloneYxml = yxml.clone()
+  ydoc.get('copyarr').insert(0, [cloneYxml])
+  t.assert(cloneYxml.length === 3)
+  t.compare(cloneYxml.toJSON(), yxml.toJSON())
+}
 
-    const expected = [
-        '<p>hello</p>',
-        'hello',
-        'world'
+/**
+ * @param {t.TestCase} _tc
+ */
+export const testFormattingBug = _tc => {
+  const yxml = new Y.Doc().get()
+  const q = {
+    children: [
+      { type: 'insert', insert: 'A', format: { em: {}, strong: {} } },
+      { type: 'insert', insert: 'B', format: { em: {} } },
+      { type: 'insert', insert: 'C', format: { em: {}, strong: {} } }
     ]
-    t.compareArrays(actual, expected)
+  }
+  yxml.applyDelta(q)
+  t.compare(yxml.toDelta(), q)
 }
 
 /**
- * @param {t.TestCase} tc
+ * @param {t.TestCase} _tc
  */
-export const testXmlTextObserver = tc => {
-    const d1 = new Y.YDoc()
-    const f = d1.getXmlFragment('test');
-    const x = new Y.YXmlText()
-    f.push(x)
-    let target = null
-    let attributes = null
-    let delta = null
-    let origin = null
-    let callback = e => {
-        target = e.target
-        attributes = e.keys
-        delta = e.delta
-        origin = e.origin
-    }
-    x.observe(callback)
-
-    // set initial attributes
-    d1.transact(txn => {
-        x.setAttribute('attr1', 'value1', txn)
-        x.setAttribute('attr2', 'value2', txn)
-    }, 'TEST_ORIGIN')
-    t.compare(target.toString(), x.toString())
-    t.compare(delta, [])
-    t.compare(attributes, {
-        attr1: {action: 'add', newValue: 'value1'},
-        attr2: {action: 'add', newValue: 'value2'}
-    })
-    t.compare(origin, 'TEST_ORIGIN')
-    target = null
-    attributes = null
-    delta = null
-
-    // update attributes
-    d1.transact(txn => {
-        x.setAttribute('attr1', 'value11', txn)
-        x.removeAttribute('attr2', txn)
-    }, 'TEST_ORIGIN2')
-    t.compare(target.toString(), x.toString())
-    t.compare(delta, [])
-    t.compare(attributes, {
-        attr1: {action: 'update', oldValue: 'value1', newValue: 'value11'},
-        attr2: {action: 'delete', oldValue: 'value2'}
-    })
-    t.compare(origin, 'TEST_ORIGIN2')
-    target = null
-    attributes = null
-    delta = null
-
-    // insert initial data to an empty YText
-    x.insert(0, 'abcd')
-    t.compare(target.toString(), x.toString())
-    t.compare(delta, [{insert: 'abcd'}])
-    t.compare(attributes, {})
-    target = null
-    attributes = null
-    delta = null
-
-    // remove 2 chars from the middle
-    x.delete(1, 2)
-    t.compare(target.toString(), x.toString())
-    t.compare(delta, [{retain: 1}, {delete: 2}])
-    t.compare(attributes, {})
-    target = null
-    attributes = null
-    delta = null
-
-    // insert new item in the middle
-    x.insert(1, 'e')
-    t.compare(target.toString(), x.toString())
-    t.compare(delta, [{retain: 1}, {insert: 'e'}])
-    t.compare(attributes, {})
-    target = null
-    attributes = null
-    delta = null
-
-    // free the observer and make sure that callback is no longer called
-    t.assert(x.unobserve(callback), 'unobserve failed')
-    x.insert(1, 'fgh')
-    t.compare(target, null)
-    t.compare(attributes, null)
-    t.compare(delta, null)
+export const testElement = _tc => {
+  const yxmlel = new Y.Doc().get()
+  const text1 = new Y.Node('text1')
+  const text2 = new Y.Node('text2')
+  yxmlel.insert(0, [text1, text2])
+  t.compareArrays(yxmlel.toArray(), [text1, text2])
 }
+
 /**
- * @param {t.TestCase} tc
+ * @param {t.TestCase} _tc
  */
-export const testXmlElementObserver = tc => {
-    const d1 = new Y.YDoc()
-    const f = d1.getXmlFragment('test');
-    const x = new Y.YXmlElement('div')
-    f.push(x)
-    let target = null
-    let attributes = null
-    let nodes = null
-    let callback = e => {
-        target = e.target
-        attributes = e.keys
-        nodes = e.delta
-    }
-    x.observe(callback)
-
-    // insert initial attributes
-    d1.transact(txn => {
-        x.setAttribute('attr1', 'value1', txn)
-        x.setAttribute('attr2', 'value2', txn)
-    })
-    t.compare(target.toString(), x.toString())
-    t.compare(nodes, [])
-    t.compare(attributes, {
-        attr1: {action: 'add', newValue: 'value1'},
-        attr2: {action: 'add', newValue: 'value2'}
-    })
-    target = null
-    attributes = null
-    nodes = null
-
-    // update attributes
-    d1.transact(txn => {
-        x.setAttribute('attr1', 'value11', txn)
-        x.removeAttribute('attr2', txn)
-    })
-    t.compare(target.toString(), x.toString())
-    t.compare(nodes, [])
-    t.compare(attributes, {
-        attr1: {action: 'update', oldValue: 'value1', newValue: 'value11'},
-        attr2: {action: 'delete', oldValue: 'value2'}
-    })
-    target = null
-    attributes = null
-    nodes = null
-
-    // add children
-    d1.transact(txn => {
-        x.push(new Y.YXmlElement('div'), txn)
-        x.push(new Y.YXmlElement('p'), txn)
-    })
-    t.compare(target.toString(), x.toString())
-    t.compare(nodes[0].insert.length, 2) // [{ insert: [div, p] }]
-    t.compare(attributes, {})
-    target = null
-    attributes = null
-    nodes = null
-
-    // remove a child
-    x.delete(0, 1)
-    t.compare(target.toString(), x.toString())
-    t.compare(nodes, [{delete: 1}])
-    t.compare(attributes, {})
-    target = null
-    attributes = null
-    nodes = null
-
-    // insert child again
-    let txt = new Y.YXmlText()
-    x.push(txt)
-    t.compare(target.toString(), x.toString())
-    t.compare(nodes[0], {retain: 1});
-    t.assert(nodes[1].insert != null)
-    t.compare(attributes, {})
-    target = null
-    attributes = null
-    nodes = null
-
-    // free the observer and make sure that callback is no longer called
-    t.assert(x.unobserve(callback), 'unobserve failed')
-    x.insert(0, new Y.YXmlElement('head'))
-    t.compare(target, null)
-    t.compare(nodes, null)
-    t.compare(attributes, null)
+export const testToString = _tc => {
+  const root = new Y.Doc().get('root', 'div')
+  const p = new Y.Node('p')
+  root.push([p, 'tail'])
+  p.insert(0, 'hello')
+  p.setAttr('class', 'x')
+  root.setAttr('id', 1)
+  t.compare(root.toString(), '<div id=1><p class="x">hello</p>tail</div>')
+  t.compare(p.toString(), '<p class="x">hello</p>')
+  t.compare(new Y.Doc().get().toString({ forceTag: true }), '< />')
+  t.compare(root.toJSON(), { name: 'div', children: [{ name: 'p', children: ['hello'], attrs: { class: 'x' } }, 'tail'], attrs: { id: 1 } })
 }

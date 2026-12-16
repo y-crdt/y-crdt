@@ -1,10 +1,11 @@
 use criterion::*;
-use fastrand::Rng;
+use rand::distributions::Alphanumeric;
+use rand::prelude::StdRng;
+use rand::{Rng, RngCore, SeedableRng};
 use std::cell::Cell;
 use std::collections::HashMap;
-use yrs::encoding::read::{Cursor, Read};
-use yrs::updates::decoder::Decode;
-use yrs::{Array, Doc, Map, MapRef, Text, TextRef, Transact, TransactionMut, Update};
+use yrs::lib0::{Cursor, Decode, Read};
+use yrs::{Doc, In, TransactionMut, Update};
 
 const N: usize = 6000;
 const SQRT_N: usize = 77 * 20;
@@ -20,8 +21,12 @@ enum ArrayOp {
     Delete(u32, u32),
 }
 
-fn b1_1(rng: &mut Rng, size: usize) -> Vec<TextOp> {
-    let sample: Vec<_> = (0..size).map(|_| rng.alphanumeric().to_string()).collect();
+fn b1_1<R: RngCore>(rng: &mut R, size: usize) -> Vec<TextOp> {
+    let sample: Vec<_> = rng
+        .sample_iter(&Alphanumeric)
+        .take(size)
+        .map(|c| c.to_string())
+        .collect();
 
     (0..size as u32)
         .into_iter()
@@ -30,13 +35,21 @@ fn b1_1(rng: &mut Rng, size: usize) -> Vec<TextOp> {
         .collect()
 }
 
-fn b1_2(rng: &mut Rng, size: usize) -> Vec<TextOp> {
-    let s: String = (0..size).map(|_| rng.alphanumeric()).collect();
+fn b1_2<R: RngCore>(rng: &mut R, size: usize) -> Vec<TextOp> {
+    let s: String = rng
+        .sample_iter(&Alphanumeric)
+        .take(size)
+        .map(|c| c as char)
+        .collect();
     vec![TextOp::Insert(0, s)]
 }
 
-fn b1_3(rng: &mut Rng, size: usize) -> Vec<TextOp> {
-    let sample: Vec<_> = (0..size).map(|_| rng.alphanumeric().to_string()).collect();
+fn b1_3<R: RngCore>(rng: &mut R, size: usize) -> Vec<TextOp> {
+    let sample: Vec<_> = rng
+        .sample_iter(&Alphanumeric)
+        .take(size)
+        .map(|c| c.to_string())
+        .collect();
 
     (0..size as u32)
         .into_iter()
@@ -45,58 +58,76 @@ fn b1_3(rng: &mut Rng, size: usize) -> Vec<TextOp> {
         .collect()
 }
 
-fn b1_4(rng: &mut Rng, size: usize) -> Vec<TextOp> {
-    let sample: Vec<_> = (0..size).map(|_| rng.alphanumeric().to_string()).collect();
+fn b1_4<R: RngCore>(rng: &mut R, size: usize) -> Vec<TextOp> {
+    let sample: Vec<_> = rng
+        .sample_iter(&Alphanumeric)
+        .take(size)
+        .map(|c| c.to_string())
+        .collect();
 
     (0..size as u32)
         .into_iter()
         .zip(sample)
         .map(|(i, str)| {
-            let idx = rng.u32(0..i.max(1));
+            let idx = rng.gen_range(0..i.max(1));
             TextOp::Insert(idx, str)
         })
         .collect()
 }
 
-fn gen_string(rng: &mut Rng, min: usize, max: usize) -> String {
-    let len = rng.usize(min..max);
-    (0..len).map(|_| rng.alphanumeric()).collect()
+fn gen_string<R: RngCore>(rng: &mut R, min: usize, max: usize) -> String {
+    let len = rng.gen_range(min..max);
+    rng.sample_iter(&Alphanumeric)
+        .take(len)
+        .map(|x| x as char)
+        .collect()
 }
 
-fn b1_5(rng: &mut Rng, size: usize) -> Vec<TextOp> {
+fn b1_5<R: RngCore>(rng: &mut R, size: usize) -> Vec<TextOp> {
     (0..size as u32)
         .into_iter()
         .map(|i| {
             let str = gen_string(rng, 2, 10);
-            let idx = rng.u32(0..i.max(1));
+            let idx = rng.gen_range(0..i.max(1));
             TextOp::Insert(idx, str)
         })
         .collect()
 }
 
-fn b1_6(rng: &mut Rng, size: usize) -> Vec<TextOp> {
-    let s: String = (0..size).map(|_| rng.alphanumeric()).collect();
+fn b1_6<R: RngCore>(rng: &mut R, size: usize) -> Vec<TextOp> {
+    let s: String = rng
+        .sample_iter(&Alphanumeric)
+        .take(size)
+        .map(|x| x as char)
+        .collect();
     let len = s.len() as u32;
     vec![TextOp::Insert(0, s), TextOp::Delete(0, len)]
 }
 
-fn b1_7(rng: &mut Rng, size: usize) -> Vec<TextOp> {
+fn b1_7<R: RngCore>(rng: &mut R, size: usize) -> Vec<TextOp> {
     let total_len = Cell::new(0u32);
     (0..size as u32)
         .into_iter()
         .map(|_| {
             let total = total_len.get();
-            let idx = if total == 0 { 0 } else { rng.u32(0..total) };
-            if total == idx || rng.bool() {
+            let idx = if total == 0 {
+                0
+            } else {
+                rng.gen_range(0..total)
+            };
+            if total == idx || rng.gen_bool(0.5) {
                 let str = {
-                    let len = rng.u32(2..10);
+                    let len = rng.gen_range(2..10);
                     total_len.set(total + len);
-                    (0..len).map(|_| rng.alphanumeric()).collect()
+                    rng.sample_iter(&Alphanumeric)
+                        .take(len as usize)
+                        .map(|x| x as char)
+                        .collect()
                 };
                 TextOp::Insert(idx, str)
             } else {
                 let hi = (total - idx).min(9);
-                let len = if hi == 1 { 1 } else { rng.u32(1..hi) };
+                let len = if hi == 1 { 1 } else { rng.gen_range(1..hi) };
                 total_len.set(total - len);
                 TextOp::Delete(idx, len)
             }
@@ -104,156 +135,143 @@ fn b1_7(rng: &mut Rng, size: usize) -> Vec<TextOp> {
         .collect()
 }
 
-fn b1_8(rng: &mut Rng, size: usize) -> Vec<ArrayOp> {
+fn b1_8<R: RngCore>(rng: &mut R, size: usize) -> Vec<ArrayOp> {
     let ops: Vec<ArrayOp> = (0..size)
-        .map(|i| ArrayOp::Insert(i as u32, vec![rng.u32(..)]))
+        .map(|i| ArrayOp::Insert(i as u32, vec![rng.r#gen()]))
         .collect();
     ops
 }
 
-fn b1_9(rng: &mut Rng, size: usize) -> Vec<ArrayOp> {
-    let sample: Vec<u32> = (0..size).map(|_| rng.u32(..)).collect();
+fn b1_9<R: RngCore>(rng: &mut R, size: usize) -> Vec<ArrayOp> {
+    let sample: Vec<u32> = (0..size).map(|_| rng.r#gen()).collect();
     vec![ArrayOp::Insert(0, sample)]
 }
 
-fn b1_10(rng: &mut Rng, size: usize) -> Vec<ArrayOp> {
+fn b1_10<R: RngCore>(rng: &mut R, size: usize) -> Vec<ArrayOp> {
     (0..size)
-        .map(|_| ArrayOp::Insert(0, vec![rng.u32(..)]))
+        .map(|_| ArrayOp::Insert(0, vec![rng.r#gen()]))
         .collect()
 }
 
-fn b1_11(rng: &mut Rng, size: usize) -> Vec<ArrayOp> {
+fn b1_11<R: RngCore>(rng: &mut R, size: usize) -> Vec<ArrayOp> {
     (0..size)
         .map(|i| {
-            let idx = rng.u32(0..(i as u32).max(1));
-            let values = vec![rng.u32(..)];
+            let idx = rng.gen_range(0..(i as u32).max(1));
+            let values = vec![rng.r#gen()];
             ArrayOp::Insert(idx, values)
         })
         .collect()
 }
 
-fn text_benchmark<F>(c: &mut Criterion, name: &str, gen: F)
+fn text_benchmark<F>(c: &mut Criterion, name: &str, gen_ops: F)
 where
-    F: FnOnce(&mut Rng, usize) -> Vec<TextOp>,
+    F: FnOnce(&mut StdRng, usize) -> Vec<TextOp>,
 {
-    let input = {
-        let doc = Doc::new();
-        let txt = doc.get_or_insert_text("text");
-        let mut rng = Rng::with_seed(SEED);
-        let ops = gen(&mut rng, N);
-        (doc, txt, ops)
-    };
+    let mut rng = StdRng::seed_from_u64(SEED);
+    let ops = gen_ops(&mut rng, N);
 
-    c.bench_with_input(
-        BenchmarkId::new(name, input.2.len()),
-        &input,
-        |b, (doc, text, ops)| {
-            b.iter(|| {
-                for op in ops.iter() {
-                    let mut txn = doc.transact_mut();
-                    match op {
-                        TextOp::Insert(idx, txt) => text.insert(&mut txn, *idx, txt),
-                        TextOp::Delete(idx, len) => text.remove_range(&mut txn, *idx, *len),
-                    }
+    c.bench_with_input(BenchmarkId::new(name, ops.len()), &ops, |b, ops| {
+        b.iter(|| {
+            let mut doc = Doc::new();
+            for op in ops.iter() {
+                let mut txn = doc.transact_mut();
+                let mut text = txn.node_mut("text").unwrap();
+                match op {
+                    TextOp::Insert(idx, txt) => text.insert_text(*idx, txt),
+                    TextOp::Delete(idx, len) => text.remove(*idx, *len),
                 }
-            });
-        },
-    );
+            }
+        });
+    });
 }
 
-fn array_benchmark<F>(c: &mut Criterion, name: &str, gen: F)
+fn array_benchmark<F>(c: &mut Criterion, name: &str, gen_ops: F)
 where
-    F: FnOnce(&mut Rng, usize) -> Vec<ArrayOp>,
+    F: FnOnce(&mut StdRng, usize) -> Vec<ArrayOp>,
 {
-    let input = {
-        let doc = Doc::new();
-        let array = doc.get_or_insert_array("text");
-        let mut rng = Rng::with_seed(SEED);
-        let ops = gen(&mut rng, N);
-        (doc, array, ops)
-    };
+    let mut rng = StdRng::seed_from_u64(SEED);
+    let ops = gen_ops(&mut rng, N);
 
-    c.bench_with_input(
-        BenchmarkId::new(name, input.2.len()),
-        &input,
-        |b, (doc, array, ops)| {
-            b.iter(|| {
-                for op in ops.iter() {
-                    let mut txn = doc.transact_mut();
-                    match op {
-                        ArrayOp::Insert(idx, values) => {
-                            array.insert_range(&mut txn, *idx, values.clone())
-                        }
-                        ArrayOp::Delete(idx, len) => array.remove_range(&mut txn, *idx, *len),
-                    }
+    c.bench_with_input(BenchmarkId::new(name, ops.len()), &ops, |b, ops| {
+        b.iter(|| {
+            let mut doc = Doc::new();
+            for op in ops.iter() {
+                let mut txn = doc.transact_mut();
+                let mut array = txn.node_mut("array").unwrap();
+                match op {
+                    ArrayOp::Insert(idx, values) => array.insert_range(*idx, values.clone()),
+                    ArrayOp::Delete(idx, len) => array.remove(*idx, *len),
                 }
-            });
-        },
-    );
+            }
+        });
+    });
 }
 
-fn concurrent_text_benchmark<F>(c: &mut Criterion, name: &str, gen: F)
+fn concurrent_text_benchmark<F>(c: &mut Criterion, name: &str, gen_ops: F)
 where
-    F: FnOnce(&mut Rng, usize) -> Vec<(TextOp, TextOp)>,
+    F: FnOnce(&mut StdRng, usize) -> Vec<(TextOp, TextOp)>,
 {
-    let input = {
-        let d1 = Doc::new();
-        let t1 = d1.get_or_insert_text("text");
+    let mut rng = StdRng::seed_from_u64(SEED);
+    let ops = gen_ops(&mut rng, N);
 
-        let d2 = Doc::new();
-        let t2 = d2.get_or_insert_text("text");
-
-        let mut rng = Rng::with_seed(SEED);
-        let ops = gen(&mut rng, N);
-        (d1, t1, d2, t2, ops)
-    };
-
-    fn apply(txn: &mut TransactionMut, txt: &TextRef, op: &TextOp) {
+    fn apply(txn: &mut TransactionMut, op: &TextOp) {
+        let mut txt = txn.node_mut("text").unwrap();
         match op {
-            TextOp::Insert(idx, content) => txt.insert(txn, *idx, content),
-            TextOp::Delete(idx, len) => txt.remove_range(txn, *idx, *len),
+            TextOp::Insert(idx, content) => txt.insert_text(*idx, content),
+            TextOp::Delete(idx, len) => txt.remove(*idx, *len),
         }
     }
 
-    c.bench_with_input(
-        BenchmarkId::new(name, N),
-        &input,
-        |b, (d1, t1, d2, t2, ops)| {
-            b.iter(|| {
-                for (o1, o2) in ops {
-                    let mut txn1 = d1.transact_mut();
-                    apply(&mut txn1, t1, o1);
-                    let u1 = txn1.encode_update_v1();
+    c.bench_with_input(BenchmarkId::new(name, N), &ops, |b, ops| {
+        b.iter(|| {
+            let mut d1 = Doc::new();
+            let mut d2 = Doc::new();
 
-                    let mut txn2 = d2.transact_mut();
-                    apply(&mut txn2, t2, o2);
-                    let u2 = txn2.encode_update_v1();
+            for (o1, o2) in ops {
+                let mut txn1 = d1.transact_mut();
+                apply(&mut txn1, o1);
+                let u1 = txn1.encode_update_v1();
+                drop(txn1);
 
-                    txn1.apply_update(Update::decode_v1(u2.as_slice()).unwrap());
-                    txn2.apply_update(Update::decode_v1(u1.as_slice()).unwrap());
-                }
-            });
-        },
-    );
+                let mut txn2 = d2.transact_mut();
+                apply(&mut txn2, o2);
+                let u2 = txn2.encode_update_v1();
+                drop(txn2);
+
+                d1.transact_mut()
+                    .apply_update(Update::decode_v1(u2.as_slice()).unwrap());
+                d2.transact_mut()
+                    .apply_update(Update::decode_v1(u1.as_slice()).unwrap());
+            }
+        });
+    });
 }
 
-fn b2_1(rng: &mut Rng, size: usize) -> Vec<(TextOp, TextOp)> {
-    let s1 = (0..size).map(|_| rng.alphanumeric()).collect();
-    let s2 = (0..size).map(|_| rng.alphanumeric()).collect();
+fn b2_1<R: RngCore>(rng: &mut R, size: usize) -> Vec<(TextOp, TextOp)> {
+    let s1 = rng
+        .sample_iter(&Alphanumeric)
+        .take(size)
+        .map(|x| x as char)
+        .collect();
+    let s2 = rng
+        .sample_iter(&Alphanumeric)
+        .take(size)
+        .map(|x| x as char)
+        .collect();
     let a = TextOp::Insert(0, s1);
     let b = TextOp::Insert(0, s2);
     vec![(a, b)]
 }
 
-fn b2_2(rng: &mut Rng, size: usize) -> Vec<(TextOp, TextOp)> {
+fn b2_2<R: RngCore>(rng: &mut R, size: usize) -> Vec<(TextOp, TextOp)> {
     (0..size as u32)
         .into_iter()
         .map(|i| {
-            let ca = rng.alphanumeric();
-            let ia = rng.u32(0..i.max(1));
+            let ca: char = rng.sample_iter(&Alphanumeric).next().unwrap() as char;
+            let ia = rng.gen_range(0..i.max(1));
 
-            let cb = rng.alphanumeric();
-            let ib = rng.u32(0..i.max(1));
+            let cb: char = rng.sample_iter(&Alphanumeric).next().unwrap() as char;
+            let ib = rng.gen_range(0..i.max(1));
 
             (
                 TextOp::Insert(ia, ca.to_string()),
@@ -263,19 +281,19 @@ fn b2_2(rng: &mut Rng, size: usize) -> Vec<(TextOp, TextOp)> {
         .collect()
 }
 
-fn b2_3(rng: &mut Rng, size: usize) -> Vec<(TextOp, TextOp)> {
+fn b2_3<R: RngCore>(rng: &mut R, size: usize) -> Vec<(TextOp, TextOp)> {
     let total_len1 = Cell::new(0u32);
     let total_len2 = Cell::new(0u32);
     (0..size as u32)
         .into_iter()
         .map(|_| {
             let t1 = total_len1.get();
-            let i1 = rng.u32(0..t1.max(1));
+            let i1 = rng.gen_range(0..t1.max(1));
             let s1 = gen_string(rng, 3, 9);
             total_len1.set(t1 + s1.len() as u32);
 
             let t2 = total_len2.get();
-            let i2 = rng.u32(0..t2.max(1));
+            let i2 = rng.gen_range(0..t2.max(1));
             let s2 = gen_string(rng, 3, 9);
             total_len2.set(t2 + s2.len() as u32);
 
@@ -284,20 +302,20 @@ fn b2_3(rng: &mut Rng, size: usize) -> Vec<(TextOp, TextOp)> {
         .collect()
 }
 
-fn b2_4(rng: &mut Rng, size: usize) -> Vec<(TextOp, TextOp)> {
+fn b2_4<R: RngCore>(rng: &mut R, size: usize) -> Vec<(TextOp, TextOp)> {
     let mut total_len1 = Cell::new(0u32);
     let mut total_len2 = Cell::new(0u32);
 
-    fn make_op(rng: &mut Rng, total: &mut Cell<u32>) -> TextOp {
+    fn make_op<R: RngCore>(rng: &mut R, total: &mut Cell<u32>) -> TextOp {
         let t = total.get();
-        let idx = rng.u32(0..t.max(1));
-        if t == idx || rng.bool() {
+        let idx = rng.gen_range(0..t.max(1));
+        if t == idx || rng.gen_bool(0.5) {
             let str = gen_string(rng, 3, 9);
             total.set(t + str.len() as u32);
             TextOp::Insert(idx, str)
         } else {
             let hi = (t - idx).min(9);
-            let len = if hi == 1 { 1 } else { rng.u32(1..hi) };
+            let len = if hi == 1 { 1 } else { rng.gen_range(1..hi) };
             total.set(t - len);
             TextOp::Delete(idx, len)
         }
@@ -316,75 +334,66 @@ fn b2_4(rng: &mut Rng, size: usize) -> Vec<(TextOp, TextOp)> {
 
 fn n_concurrent_map_benchmark<F>(c: &mut Criterion, name: &str, f: F)
 where
-    F: Fn(&MapRef, &mut TransactionMut, usize),
+    F: Fn(&mut TransactionMut, usize),
 {
-    let input: Vec<_> = (0..SQRT_N)
+    let updates: Vec<_> = (0..SQRT_N)
         .into_iter()
         .map(|i| {
-            let doc = Doc::new();
-            let map = doc.get_or_insert_map("map");
-            let update = {
-                let mut txn = doc.transact_mut();
-                f(&map, &mut txn, i);
-                txn.encode_update_v1()
-            };
-            (doc, update)
+            let mut doc = Doc::new();
+            let mut txn = doc.transact_mut();
+            f(&mut txn, i);
+            txn.encode_update_v1()
         })
         .collect();
 
-    c.bench_with_input(BenchmarkId::new(name, SQRT_N), &input, |b, input| {
+    c.bench_with_input(BenchmarkId::new(name, SQRT_N), &updates, |b, updates| {
         b.iter(|| {
-            let mut iter = input.into_iter();
-            let (doc, _) = iter.next().unwrap();
+            let mut doc = Doc::new();
             let mut txn = doc.transact_mut();
-            while let Some((_, update)) = iter.next() {
-                txn.apply_update(Update::decode_v1(update.as_slice()).unwrap());
+            for update in updates {
+                txn.apply_update(Update::decode_v1(update.as_slice()).unwrap())
+                    .unwrap();
             }
         });
     });
 }
 
-fn b3_1(map: &MapRef, txn: &mut TransactionMut, i: usize) {
-    map.insert(txn, "v", i as u32);
+fn b3_1(txn: &mut TransactionMut, i: usize) {
+    txn.node_mut("map").unwrap().insert_attr("v", i as u32);
 }
 
-fn b3_2(map: &MapRef, txn: &mut TransactionMut, i: usize) {
+fn b3_2(txn: &mut TransactionMut, i: usize) {
     let mut o = HashMap::with_capacity(2);
     o.insert("name".to_string(), i.to_string());
     o.insert("address".to_string(), "here".to_string());
 
-    map.insert(txn, "v", o);
+    txn.node_mut("map").unwrap().insert_attr("v", In::from(o));
 }
 
-fn b3_3(map: &MapRef, txn: &mut TransactionMut, i: usize) {
+fn b3_3(txn: &mut TransactionMut, i: usize) {
     let mut str = String::with_capacity(i * SQRT_N);
     for _ in 0..SQRT_N {
         str.push_str(i.to_string().as_str());
     }
-    map.insert(txn, "v", str);
+    txn.node_mut("map").unwrap().insert_attr("v", str);
 }
 
 fn b3_4(c: &mut Criterion, name: &str) {
-    let input: Vec<_> = (0..SQRT_N)
+    let updates: Vec<_> = (0..SQRT_N)
         .into_iter()
         .map(|i| {
-            let doc = Doc::new();
-            let array = doc.get_or_insert_array("array");
-            let update = {
-                let mut txn = doc.transact_mut();
-                array.insert(&mut txn, 0, i.to_string());
-                txn.encode_update_v1()
-            };
-            (doc, update)
+            let mut doc = Doc::new();
+            let mut txn = doc.transact_mut();
+            txn.node_mut("array").unwrap().insert(0, i.to_string());
+            txn.encode_update_v1()
         })
         .collect();
 
-    c.bench_with_input(BenchmarkId::new(name, SQRT_N), &input, |b, input| {
+    c.bench_with_input(BenchmarkId::new(name, SQRT_N), &updates, |b, updates| {
         b.iter(|| {
-            let mut iter = input.into_iter();
-            let (doc, _) = iter.next().unwrap();
+            let mut doc = Doc::new();
             let mut txn = doc.transact_mut();
-            while let Some((_, update)) = iter.next() {
+            for update in updates {
                 txn.apply_update(Update::decode_v1(update.as_slice()).unwrap());
             }
         });
@@ -392,49 +401,47 @@ fn b3_4(c: &mut Criterion, name: &str) {
 }
 
 fn b4_1(c: &mut Criterion, name: &str) {
-    let doc = Doc::new();
-    let txt = doc.get_or_insert_text("text");
-    let input = read_input("./assets/bench-input/b4-editing-trace.bin");
+    let input = read_input(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../assets/bench-input/b4-editing-trace.bin"
+    ));
 
-    c.bench_with_input(
-        BenchmarkId::new(name, input.len()),
-        &(doc, txt, input),
-        |b, (doc, txt, input)| {
-            b.iter(|| {
-                for i in input {
-                    let mut txn = doc.transact_mut();
-                    match i {
-                        TextOp::Insert(idx, chunk) => txt.insert(&mut txn, *idx, chunk),
-                        TextOp::Delete(idx, len) => txt.remove_range(&mut txn, *idx, *len),
-                    }
+    c.bench_with_input(BenchmarkId::new(name, input.len()), &input, |b, input| {
+        b.iter(|| {
+            let mut doc = Doc::new();
+            let mut txn = doc.transact_mut();
+            let mut txt = txn.node_mut("text").unwrap();
+            for i in input {
+                match i {
+                    TextOp::Insert(idx, chunk) => txt.insert_text(*idx, chunk),
+                    TextOp::Delete(idx, len) => txt.remove(*idx, *len),
                 }
-            });
-        },
-    );
+            }
+        });
+    });
 }
 
 fn b4_2(c: &mut Criterion, name: &str) {
-    let doc = Doc::new();
-    let txt = doc.get_or_insert_text("text");
     let mut buf = Vec::with_capacity(400 * 1024);
-    let mut f = std::fs::File::open("./assets/bench-input/b4-update.bin").unwrap();
+    let mut f = std::fs::File::open(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../assets/bench-input/b4-update.bin"
+    ))
+    .unwrap();
     std::io::Read::read_to_end(&mut f, &mut buf).unwrap();
 
-    c.bench_with_input(
-        BenchmarkId::new(name, buf.len()),
-        &(doc, txt, buf),
-        |b, (doc, _txt, buf)| {
-            b.iter(|| {
-                let mut txn = doc.transact_mut();
-                txn.apply_update(Update::decode_v1(buf.as_slice()).unwrap());
-            });
-        },
-    );
+    c.bench_with_input(BenchmarkId::new(name, buf.len()), &buf, |b, buf| {
+        b.iter(|| {
+            let mut doc = Doc::new();
+            let mut txn = doc.transact_mut();
+            txn.apply_update(Update::decode_v1(buf.as_slice()).unwrap());
+        });
+    });
 }
 
 fn read_input(fpath: &str) -> Vec<TextOp> {
     use std::fs::File;
-    use yrs::updates::decoder::DecoderV1;
+    use yrs::lib0::DecoderV1;
 
     let mut f = File::open(fpath).unwrap();
     let mut buf = Vec::new();
@@ -443,79 +450,116 @@ fn read_input(fpath: &str) -> Vec<TextOp> {
     let len: usize = decoder.read_var().unwrap();
     let mut result = Vec::with_capacity(len);
     for _ in 0..len {
-        let op = {
-            match decoder.read_var().unwrap() {
-                1u32 => {
-                    let idx = decoder.read_var().unwrap();
-                    let chunk = decoder.read_string().unwrap();
-                    TextOp::Insert(idx, chunk.to_string())
-                }
-                2u32 => {
-                    let idx = decoder.read_var().unwrap();
-                    let len = decoder.read_var().unwrap();
-                    TextOp::Delete(idx, len)
-                }
-                other => panic!("unrecognized TextOp tag type: {}", other),
+        let op: usize = decoder.read_var().unwrap();
+        match op {
+            1 => {
+                let idx: u32 = decoder.read_var().unwrap();
+                let chunk = decoder.read_string().unwrap();
+                result.push(TextOp::Insert(idx, chunk.to_string()));
             }
-        };
-        result.push(op);
+            2 => {
+                let idx: u32 = decoder.read_var().unwrap();
+                let len: u32 = decoder.read_var().unwrap();
+                result.push(TextOp::Delete(idx, len));
+            }
+            _ => panic!("unrecognized TextOp: {}", op),
+        }
     }
     result
 }
 
-fn bench(c: &mut Criterion) {
-    text_benchmark(c, "[B1.1] Append N characters", b1_1);
-    text_benchmark(c, "[B1.2] Insert string of length N", b1_2);
-    text_benchmark(c, "[B1.3] Prepend N characters", b1_3);
-    text_benchmark(c, "[B1.4] Insert N characters at random positions", b1_4);
-    text_benchmark(c, "[B1.5] Insert N words at random positions", b1_5);
-    //text_benchmark(c, "[B1.6] Insert string, then delete it", b1_6);
-    text_benchmark(c, "[B1.7] Insert/Delete strings at random positions", b1_7);
-    array_benchmark(c, "[B1.8] Append N numbers", b1_8);
-    array_benchmark(c, "[B1.9] Insert Array of N numbers", b1_9);
-    array_benchmark(c, "[B1.10] Prepend N numbers", b1_10);
-    array_benchmark(c, "[B1.11] Insert N numbers at random positions", b1_11);
-
-    concurrent_text_benchmark(
-        c,
-        "[B2.1] Concurrently insert string of length N at index 0",
-        b2_1,
-    );
-    concurrent_text_benchmark(
-        c,
-        "[B2.2] Concurrently insert N characters at random positions",
-        b2_2,
-    );
-    concurrent_text_benchmark(
-        c,
-        "[B2.3] Concurrently insert N words at random positions",
-        b2_3,
-    );
-    concurrent_text_benchmark(c, "[B2.4] Concurrently insert & delete", b2_4);
-
-    n_concurrent_map_benchmark(
-        c,
-        "[B3.1] 20√N clients concurrently set number in Map",
-        b3_1,
-    );
-    n_concurrent_map_benchmark(
-        c,
-        "[B3.2] 20√N clients concurrently set Object in Map",
-        b3_2,
-    );
-    n_concurrent_map_benchmark(
-        c,
-        "[B3.3] 20√N clients concurrently set String in Map",
-        b3_3,
-    );
-    b3_4(c, "[B3.4] 20√N clients concurrently insert text in Array");
-    b4_2(c, "[B4.2] Apply real-world document snapshot of size");
-    b4_1(c, "[B4.1] Apply real-world editing dataset");
+fn bench_b1_1(c: &mut Criterion) {
+    text_benchmark(c, "B1.1", b1_1)
+}
+fn bench_b1_2(c: &mut Criterion) {
+    text_benchmark(c, "B1.2", b1_2)
+}
+fn bench_b1_3(c: &mut Criterion) {
+    text_benchmark(c, "B1.3", b1_3)
+}
+fn bench_b1_4(c: &mut Criterion) {
+    text_benchmark(c, "B1.4", b1_4)
+}
+fn bench_b1_5(c: &mut Criterion) {
+    text_benchmark(c, "B1.5", b1_5)
+}
+fn bench_b1_6(c: &mut Criterion) {
+    text_benchmark(c, "B1.6", b1_6)
+}
+fn bench_b1_7(c: &mut Criterion) {
+    text_benchmark(c, "B1.7", b1_7)
+}
+fn bench_b1_8(c: &mut Criterion) {
+    array_benchmark(c, "B1.8", b1_8)
+}
+fn bench_b1_9(c: &mut Criterion) {
+    array_benchmark(c, "B1.9", b1_9)
+}
+fn bench_b1_10(c: &mut Criterion) {
+    array_benchmark(c, "B1.10", b1_10)
+}
+fn bench_b1_11(c: &mut Criterion) {
+    array_benchmark(c, "B1.11", b1_11)
+}
+fn bench_b2_1(c: &mut Criterion) {
+    concurrent_text_benchmark(c, "B2.1", b2_1)
+}
+fn bench_b2_2(c: &mut Criterion) {
+    concurrent_text_benchmark(c, "B2.2", b2_2)
+}
+fn bench_b2_3(c: &mut Criterion) {
+    concurrent_text_benchmark(c, "B2.3", b2_3)
+}
+fn bench_b2_4(c: &mut Criterion) {
+    concurrent_text_benchmark(c, "B2.4", b2_4)
+}
+fn bench_b3_1(c: &mut Criterion) {
+    n_concurrent_map_benchmark(c, "B3.1", b3_1)
+}
+fn bench_b3_2(c: &mut Criterion) {
+    n_concurrent_map_benchmark(c, "B3.2", b3_2)
+}
+fn bench_b3_3(c: &mut Criterion) {
+    n_concurrent_map_benchmark(c, "B3.3", b3_3)
+}
+fn bench_b3_4(c: &mut Criterion) {
+    b3_4(c, "B3.4")
+}
+fn bench_b4_1(c: &mut Criterion) {
+    b4_1(c, "B4.1")
+}
+fn bench_b4_2(c: &mut Criterion) {
+    b4_2(c, "B4.2")
 }
 
 criterion_group! {
-    name = benches;
+    name = text;
     config = Criterion::default().sample_size(10);
-    targets = bench,
+    targets = bench_b1_1, bench_b1_2, bench_b1_3, bench_b1_4, bench_b1_5, bench_b1_6, bench_b1_7,
 }
-criterion_main!(benches);
+
+criterion_group! {
+    name = arrays;
+    config = Criterion::default().sample_size(10);
+    targets = bench_b1_8, bench_b1_9, bench_b1_10, bench_b1_11,
+}
+
+criterion_group! {
+    name = concurrent;
+    config = Criterion::default().sample_size(10);
+    targets = bench_b2_1, bench_b2_2, bench_b2_3, bench_b2_4,
+}
+
+criterion_group! {
+    name = n_concurrent;
+    config = Criterion::default().sample_size(10);
+    targets = bench_b3_1, bench_b3_2, bench_b3_3, bench_b3_4,
+}
+
+criterion_group! {
+    name = real_world;
+    config = Criterion::default().sample_size(10);
+    targets = bench_b4_1, bench_b4_2,
+}
+
+criterion_main!(text, arrays, concurrent, n_concurrent, real_world);

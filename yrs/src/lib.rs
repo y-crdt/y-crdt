@@ -8,7 +8,7 @@
 //!
 //! **Shared Types** work just like normal data types, but they automatically sync with other peers.
 //!
-//! A **Document** is the access point to create shared types, and to listen to update events.
+//! A **Document** is the access point to create shared types and transactions over them.
 //!
 //! # Features
 //!
@@ -16,8 +16,6 @@
 //!    yrs (v0.26 and below) and yjs (pre v14). It uses 32bit [crate::ClientID]. The current default
 //!    uses 53-bit (max safe integer number in JavaScript/Yjs).
 //! - `weak` this feature enables weak references and quotations (see: [crate::WeakRef]).
-//! - `sync` this feature modifies observers callback constraints to use `Send` and `Sync` traits.
-//!   These are required when using yrs features in multithreaded environments.
 //!
 //! # Quick start
 //!
@@ -25,33 +23,31 @@
 //! the following code snippet:
 //!
 //! ```rust
-//! use yrs::{Doc, GetString, ReadTxn, StateVector, Text, Transact, Update};
-//! use yrs::updates::decoder::Decode;
-//! use yrs::updates::encoder::Encode;
+//! use yrs::{Doc, StateVector, Update};
+//! use yrs::lib0::{Decode, Encode};
 //!
-//! let doc = Doc::new();
-//! let text = doc.get_or_insert_text("article");
+//! let mut doc = Doc::new();
 //!
 //! {
 //!   let mut txn = doc.transact_mut();
-//!   text.insert(&mut txn, 0, "hello");
-//!   text.insert(&mut txn, 5, " world");
+//!   let mut text = txn.node_mut("article").unwrap();
+//!   text.insert_text(0, "hello");
+//!   text.insert_text(5, " world");
 //!   // other rich text operations include formatting or inserting embedded elements
 //! } // transaction is automatically committed when dropped
 //!
-//! assert_eq!(text.get_string(&doc.transact()), "hello world".to_owned());
+//! assert_eq!(doc.transact().node("article").unwrap().to_string(), "hello world");
 //!
 //! // synchronize state with remote replica
-//! let remote_doc = Doc::new();
-//! let remote_text = remote_doc.get_or_insert_text("article");
+//! let mut remote_doc = Doc::new();
 //! let remote_timestamp = remote_doc.transact().state_vector().encode_v1();
 //!
 //! // get update with contents not observed by remote_doc
 //! let update = doc.transact().encode_diff_v1(&StateVector::decode_v1(&remote_timestamp).unwrap());
 //! // apply update on remote doc
-//! remote_doc.transact_mut().apply_update(Update::decode_v1(&update).unwrap());
+//! remote_doc.transact_mut().apply_update(Update::decode_v1(&update).unwrap()).unwrap();
 //!
-//! assert_eq!(text.get_string(&doc.transact()), remote_text.get_string(&remote_doc.transact()));
+//! assert_eq!(remote_doc.transact().node("article").unwrap().to_string(), "hello world");
 //! ```
 //!
 //! [Doc] is a core structure of Yrs. All other structures and operations are performed in
@@ -80,27 +76,26 @@
 //! 2. [Read-write transactions](TransactionMut), create via [Transact::transact_mut]/[Transact::try_transact_mut].
 //!    These can be used to modify the internal document state. These transactions work as
 //!    intelligent batches. They are automatically committed when dropped, performing tasks like
-//!    state cleaning, metadata compression and triggering event callbacks. Read-write transactions
-//!    require exclusive access to an underlying document store - no other transaction (neither
-//!    read-write nor read-only one) can be active while read-write transaction is to be created.
+//!    state cleaning and metadata compression. Read-write transactions require exclusive access
+//!    to an underlying document store - no other transaction (neither read-write nor read-only one)
+//!    can be active while read-write transaction is to be created.
 //!
 //! In order to synchronize state between the document replicas living on a different peer processes,
 //! there are two possible cases:
 //!
-//! 1. Peer who wishes to receive an update first encodes its document's [state vector](ReadTxn::state_vector).
+//! 1. Peer who wishes to receive an update first encodes its document's [state vector](Transaction::state_vector).
 //!    It's a logical timestamp describing which updates that has been observed by this document instance
 //!    so far. This [StateVector] can be later serialized and passed to the remote collaborator. This
-//!    collaborator can then deserialize it back and [generate an update](ReadTxn::encode_diff) which
+//!    collaborator can then deserialize it back and [generate an update](Transaction::encode_diff) which
 //!    will contain all new changes performed since provided state vector. Finally this update can
 //!    be passed back to the requester, [deserialized](Update::decode) and integrated into a document
 //!    store via [TransactionMut::apply_update].
-//! 2. Another propagation mechanism relies on subscribing to [Doc::observe_update_v1] or
-//!    [Doc::observe_update_v2] events, which will be fired whenever an referenced document will
-//!    detect new changes.
+//! 2. Another propagation mechanism relies on collecting the update of every committed transaction
+//!    through [Reporter::encoder] (see [Transaction::commit]).
 //!
 //! While the 2nd option can produce smaller binary payload than 1st one at times and doesn't require
-//! request-response cycles, it cannot pass the document state prior the observer callback
-//! registration and expects that all changes will surely be delivered to other peer. A practical
+//! request-response cycles, it cannot pass the document state prior to the first reported commit
+//! and expects that all changes will surely be delivered to other peer. A practical
 //! approach (used i.e. by [y-sync protocol](https://crates.io/crates/y-sync)) is usually a combination
 //! of both variants: use 1st one on connection initialization between two peers followed by
 //! 2nd approach to deliver subsequent changes.
@@ -113,37 +108,37 @@
 //! (eg. image binaries or [ArrayRef]s that we could interpret in example as nested tables).
 //!
 //! ```rust
-//! use yrs::{Any, Array, ArrayPrelim, Doc, GetString, Text, Transact, WriteTxn, XmlFragment, XmlTextPrelim};
-//! use yrs::types::Attrs;
+//! use yrs::{Any, Delta, Doc};
+//! use yrs::node::Attrs;
 //!
-//! let doc = Doc::new();
+//! let mut doc = Doc::new();
 //! let mut txn = doc.transact_mut();
-//! let f = txn.get_or_insert_xml_fragment("article");
-//! let xml = f.insert(&mut txn, 0, XmlTextPrelim::new(""));
+//! let mut text = txn.node_mut("article").unwrap();
 //!
 //! let bold = Attrs::from([("b".into(), true.into())]);
 //! let italic = Attrs::from([("i".into(), true.into())]);
 //!
-//! xml.insert(&mut txn, 0, "hello ");
-//! xml.insert_with_attributes(&mut txn, 6, "world", italic);
-//! xml.format(&mut txn, 0, 5, bold);
+//! text.insert_text(0, "hello ");
+//! text.insert_text_fmt(6, "world", &italic);
+//! text.format(0, 5, &bold);
 //!
-//! assert_eq!(xml.get_string(&txn), "<b>hello</b> <i>world</i>");
+//! assert_eq!(text.format_xml().to_string(), "<b>hello</b> <i>world</i>");
 //!
 //! // remove formatting
 //! let remove_italic = Attrs::from([("i".into(), Any::Null)]);
-//! xml.format(&mut txn, 6, 5, remove_italic);
+//! text.format(6, 5, &remove_italic);
 //!
-//! assert_eq!(xml.get_string(&txn), "<b>hello</b> world");
+//! assert_eq!(text.format_xml().to_string(), "<b>hello</b> world");
 //!
 //! // insert binary payload eg. images
 //! let image = b"deadbeaf".to_vec();
-//! xml.insert_embed(&mut txn, 1, image);
+//! text.insert(1, image);
 //!
-//! // insert nested shared type eg. table as ArrayRef of ArrayRefs
-//! let table = xml.insert_embed(&mut txn, 5, ArrayPrelim::default());
-//! let header = table.insert(&mut txn, 0, ArrayPrelim::from(["Book title", "Author"]));
-//! let row = table.insert(&mut txn, 1, ArrayPrelim::from(["\"Moby-Dick\"", "Herman Melville"]));
+//! // insert nested node eg. table as a list of rows
+//! let table = Delta::new()
+//!     .insert(Delta::new().insert("Book title").insert("Author"))
+//!     .insert(Delta::new().insert("\"Moby-Dick\"").insert("Herman Melville"));
+//! text.insert(5, table);
 //! ```
 //!
 //! Keep in mind that this kind of special content may not be displayed using standard methods
@@ -160,30 +155,28 @@
 //! on following example:
 //!
 //! ```rust
-//! use yrs::{Doc, ClientID, GetString, ReadTxn, StateVector, Text, Transact, Update};
-//! use yrs::updates::decoder::Decode;
+//! use yrs::{Doc, StateVector, Update};
+//! use yrs::lib0::Decode;
 //!
-//! let doc1 = Doc::with_client_id(1);
-//! let text1 = doc1.get_or_insert_text("article");
+//! let mut doc1 = Doc::with_client_id(1);
 //! let mut txn1 = doc1.transact_mut();
-//! text1.insert(&mut txn1, 0, "hello");
+//! txn1.node_mut("article").unwrap().insert_text(0, "hello");
 //!
-//! let doc2 = Doc::with_client_id(2);
-//! let text2 = doc2.get_or_insert_text("article");
+//! let mut doc2 = Doc::with_client_id(2);
 //! let mut txn2 = doc2.transact_mut();
-//! text2.insert(&mut txn2, 0, "world");
+//! txn2.node_mut("article").unwrap().insert_text(0, "world");
 //!
 //! const INDEX: usize = 1;
 //!
 //! // Doc 2: cursor at index 1 points to character 'o'
-//! let str = text2.get_string(&txn2);
+//! let str = txn2.node("article").unwrap().to_string();
 //! assert_eq!(str.chars().nth(INDEX), Some('o'));
 //!
 //! // synchronize full state of doc1 -> doc2
-//! txn2.apply_update(Update::decode_v1(&txn1.encode_diff_v1(&StateVector::default())).unwrap());
+//! txn2.apply_update(Update::decode_v1(&txn1.encode_diff_v1(&StateVector::default())).unwrap()).unwrap();
 //!
 //! // Doc 2: cursor at index 1 no longer points to the same character
-//! let str = text2.get_string(&txn2);
+//! let str = txn2.node("article").unwrap().to_string();
 //! assert_ne!(str.chars().nth(INDEX), Some('o'));
 //! ```
 //!
@@ -195,34 +188,32 @@
 //! location, that will persist between concurrent updates being made:
 //!
 //! ```rust
-//! use yrs::{Assoc, ClientID, Doc, GetString, ReadTxn, IndexedSequence, StateVector, Text, Transact, Update};
-//! use yrs::updates::decoder::Decode;
+//! use yrs::{Assoc, Doc, StateVector, Update};
+//! use yrs::lib0::Decode;
 //!
-//! let doc1 = Doc::with_client_id(1);
-//! let text1 = doc1.get_or_insert_text("article");
+//! let mut doc1 = Doc::with_client_id(1);
 //! let mut txn1 = doc1.transact_mut();
-//! text1.insert(&mut txn1, 0, "hello");
+//! txn1.node_mut("article").unwrap().insert_text(0, "hello");
 //!
-//! let doc2 = Doc::with_client_id(1);
-//! let text2 = doc2.get_or_insert_text("article");
+//! let mut doc2 = Doc::with_client_id(2);
 //! let mut txn2 = doc2.transact_mut();
-//! text2.insert(&mut txn2, 0, "world");
+//! txn2.node_mut("article").unwrap().insert_text(0, "world");
 //!
 //! const INDEX: usize = 1;
 //!
 //! // Doc 2: cursor at index 1 points to character 'o'
-//! let str = text2.get_string(&txn2);
-//! assert_eq!(str.chars().nth(INDEX), Some('o'));
+//! let text2 = txn2.node("article").unwrap();
+//! assert_eq!(text2.to_string().chars().nth(INDEX), Some('o'));
 //!
 //! // get a permanent index for cursor at index 1
-//! let pos = text2.sticky_index(&mut txn2, INDEX as u32, Assoc::After).unwrap();
+//! let pos = text2.sticky_index(INDEX as u32, Assoc::After).unwrap();
 //!
 //! // synchronize full state of doc1 -> doc2
-//! txn2.apply_update(Update::decode_v1(&txn1.encode_diff_v1(&StateVector::default())).unwrap());
+//! txn2.apply_update(Update::decode_v1(&txn1.encode_diff_v1(&StateVector::default())).unwrap()).unwrap();
 //!
 //! // restore the index from position saved previously
 //! let idx = pos.get_offset(&txn2).unwrap();
-//! let str = text2.get_string(&txn2);
+//! let str = txn2.node("article").unwrap().to_string();
 //! assert_eq!(str.chars().nth(idx.index as usize), Some('o'));
 //! ```
 //!
@@ -251,29 +242,33 @@
 //! ```rust
 //! #[cfg(feature = "weak")]
 //! fn example() {
-//!     use yrs::{Doc, Text, Transact, GetString, Quotable, Map};
+//!     use yrs::{Delta, Doc};
 //!
-//!     let doc = Doc::new();
-//!     let text = doc.get_or_insert_text("text");
-//!     let map = doc.get_or_insert_map("map");
+//!     let mut doc = Doc::new();
 //!     let mut txn = doc.transact_mut();
-//!     text.insert(&mut txn, 0, "hello!");
-//!     let quote = text.quote(&txn, 0..5).unwrap();
-//!     let quote = map.insert(&mut txn, "title", quote);
+//!     let mut text = txn.node_mut("text").unwrap();
+//!     text.insert_text(0, "hello!");
+//!     let quote = text.quote(0..5).unwrap();
+//!     let quote = txn
+//!         .node_mut("map")
+//!         .unwrap()
+//!         .insert_attr("title", Delta::link(quote))
+//!         .node_id()
+//!         .unwrap();
 //!
 //!     // retrieve quoted text fragment
-//!     assert_eq!(quote.get_string(&txn), "hello".to_string());
+//!     assert_eq!(txn.node(quote.clone()).unwrap().to_string(), "hello");
 //!
 //!     // quotations are actively reacting to changes happening at source within quoted range
-//!     text.insert(&mut txn, 5, " world");
+//!     txn.node_mut("text").unwrap().insert_text(5, " world");
 //!     // since quoted range 0..5 was right-side exclusive, index 5 itself is not included in range,
 //!     // but inserts between position 4 and 5 are
-//!     assert_eq!(quote.get_string(&txn), "hello world".to_string());
+//!     assert_eq!(txn.node(quote).unwrap().to_string(), "hello world");
 //! }
 //! ```
 //!
-//! Weak refs also expose observer API that allows to subscribe to changes happening in source
-//! collections within quoted range.
+//! Changes happening in source collections within quoted range are reported as changes of the weak
+//! ref as well (see [Transaction::modified_within]).
 //!
 //! Keep in mind that weak refs don't maintain ownership over quoted elements. If a source
 //! collection removes a quoted element, it will no longer be accessible from weak ref:
@@ -281,21 +276,21 @@
 //! ```rust
 //! #[cfg(feature = "weak")]
 //! fn example() {
-//!     use yrs::{Doc, Transact, Quotable, Map};
+//!     use yrs::{Delta, Doc};
 //!
-//!     let doc = Doc::new();
-//!     let map = doc.get_or_insert_map("map");
+//!     let mut doc = Doc::new();
 //!     let mut txn = doc.transact_mut();
-//!     map.insert(&mut txn, "origin", "value");
+//!     let mut map = txn.node_mut("map").unwrap();
+//!     map.insert_attr("origin", "value");
 //!     // establish a link 'origin' entry
-//!     let link = map.link(&txn, "origin").unwrap();
-//!     let link = map.insert(&mut txn, "link", link);
-//!     let linked_value: String = link.try_deref(&txn).unwrap();
-//!     assert_eq!(linked_value, "value".to_string());
+//!     let link = map.link("origin").unwrap();
+//!     let link = map.insert_attr("link", Delta::link(link)).node_id().unwrap();
+//!     let linked_value = txn.node(link.clone()).unwrap().try_deref();
+//!     assert_eq!(linked_value, Some("value".into()));
 //!
 //!     // remove original value
-//!     map.remove(&mut txn, "origin");
-//!     let linked_value = link.try_deref_value(&txn);
+//!     txn.node_mut("map").unwrap().remove_attr("origin");
+//!     let linked_value = txn.node(link).unwrap().try_deref();
 //!     assert_eq!(linked_value, None); // linked value is no longer accessible
 //! }
 //! ```
@@ -309,66 +304,73 @@
 //! [UndoManager] is a Yrs response for these needs, supporting wide variety of options:
 //!
 //! ```rust
-//! use yrs::{Doc, GetString, ReadTxn, Text, Transact, UndoManager, Update};
-//! use yrs::undo::Options;
-//! use yrs::updates::decoder::Decode;
+//! use yrs::{ClientID, Doc, NoReporter, Reporter, UndoManager, Update};
+//! use yrs::lib0::Decode;
 //!
-//! let local = Doc::with_client_id(123);
-//! let text1 = local.get_or_insert_text("article");
-//! let mut mgr = UndoManager::with_options(Options::default());
-//! mgr.expand_scope(&local, &text1);
-//! mgr.include_origin(local.client_id()); // only track changes originating from local peer
+//! let mut local = Doc::with_client_id(123);
+//! let local_client_id = local.client_id();
+//! let mut mgr = UndoManager::new();
+//! mgr.expand_scope(&local.transact_mut().node_mut("article").unwrap());
 //!
-//! let remote = Doc::with_client_id(321);
-//! let text2 = remote.get_or_insert_text("article");
+//! let mut remote = Doc::with_client_id(321);
+//! let remote_client_id = remote.client_id();
+//!
+//! // undo manager tracks only the transactions committed with it (or passed to UndoManager::track)
+//! fn push_text(doc: &mut Doc, origin: ClientID, text: &str, r: &mut impl Reporter) {
+//!     let mut txn = doc.transact_mut_with(origin);
+//!     txn.node_mut("article").unwrap().push_text(text);
+//!     txn.commit(r);
+//! }
+//! let read_text = |doc: &Doc| doc.transact().node("article").unwrap().to_string();
 //!
 //! // perform changes locally
-//! text1.push(&mut local.transact_mut_with(local.client_id()), "hello ");
-//! mgr.reset(); // prevent previous and next operation to be treated by Undo manager as one batch
-//! text1.push(&mut local.transact_mut_with(local.client_id()), "world");
-//! assert_eq!(text1.get_string(&local.transact()), "hello world");
+//! push_text(&mut local, local_client_id, "hello ", &mut mgr);
+//! mgr.capture(); // prevent previous and next operation to be treated by Undo manager as one batch
+//! push_text(&mut local, local_client_id, "world", &mut mgr);
+//! assert_eq!(read_text(&local), "hello world");
 //!
 //! // perform remote changes - these are not being tracked by mgr
-//! {
-//!     let mut remote_txn = remote.transact_mut_with(remote.client_id());
-//!     text2.push(&mut remote_txn, "everyone");
-//!     assert_eq!(text2.get_string(&remote_txn), "everyone");
-//! }
+//! push_text(&mut remote, remote_client_id, "everyone", &mut NoReporter);
+//! assert_eq!(read_text(&remote), "everyone");
 //!
 //! // sync changes from remote to local
 //! let update = remote.transact().encode_state_as_update_v1(&local.transact().state_vector());
-//! local.transact_mut().apply_update(Update::decode_v1(&update).unwrap());
-//! assert_eq!(text1.get_string(&local.transact()), "hello worldeveryone"); // remote changes synced
+//! local.transact_mut().apply_update(Update::decode_v1(&update).unwrap()).unwrap();
+//! assert_eq!(read_text(&local), "hello worldeveryone"); // remote changes synced
 //!
-//! // undo last performed change on local
-//! mgr.undo_blocking();
-//! assert_eq!(text1.get_string(&local.transact()), "hello everyone");
+//! // undo last performed change on local, within a transaction owned by the caller
+//! let mut txn = local.transact_mut();
+//! mgr.undo(&mut txn).unwrap();
+//! txn.commit(&mut NoReporter);
+//! assert_eq!(read_text(&local), "hello everyone");
 //!
 //! // redo change we undone
-//! mgr.redo_blocking();
-//! assert_eq!(text1.get_string(&local.transact()), "hello worldeveryone");
+//! let mut txn = local.transact_mut();
+//! mgr.redo(&mut txn).unwrap();
+//! txn.commit(&mut NoReporter);
+//! assert_eq!(read_text(&local), "hello worldeveryone");
 //! ```
 //!
-//! > Keep in mind, that in order to serve its purpose, undo manager may need to implicitly create
-//! transactions over underlying [Doc] - for that reason make sure that no other transaction is
-//! active while calling methods like [UndoManager::undo] or [UndoManager::redo].
+//! > Keep in mind, that [UndoManager::undo] and [UndoManager::redo] run within a transaction
+//! provided by the caller, which must not contain any other changes. Changes made by undo/redo
+//! are never tracked as new undoable actions, so such transaction can be committed with any
+//! [Reporter] - including the undo manager itself.
 //!
 //! It's important to understand a context, in which [UndoManager] operates:
 //!
-//! - **origins** can be specific classifiers attached to read-write transactions upon creation (see:
-//!   [Transact::transact_mut_with]). Undo manager can [include](UndoManager::include_origin) any
-//!   number of origins to its track scope. By default no origin is specified: in such case undo
-//!   manager will track all changes without looking at transaction origin.
-//! - **scope** refers to shared collection references such as [TextRef], [MapRef] etc. Undo manager
-//!   will only track operations performed on tracked scope refs. By default at least one such
-//!   reference must be specified, but they can be [expanded](UndoManager::expand_scope) to include
-//!   multiple collections at once if necessary.
+//! - **tracked transactions** are the ones passed to [UndoManager::track] before being committed,
+//!   or committed with the undo manager as their [Reporter] (see: [Transaction::commit]).
+//!   Transactions committed otherwise (e.g. remote updates applied with [NoReporter]) are not
+//!   undoable.
+//! - **scope** refers to shared collections (see: [NodeRef]) or whole documents. Undo manager
+//!   will only track operations performed within its scope, which can be
+//!   [expanded](UndoManager::expand_scope) to include multiple collections - even from different
+//!   documents - at once if necessary.
 //!
 //! Notice, that undo/redo changes are **not** mapped 1-1 on the update batches committed by
 //! transactions. As an example: a frequent case includes establishing a new transaction for every
 //! user key stroke. Meanwhile we may decide to use different granularity of undo/redo actions.
-//! These are grouped together on time-based ranges (configurable in [undo::Options], which is
-//! 500ms by default). You can also set them explicitly by calling [UndoManager::reset] method.
+//! Tracked changes are grouped together until [UndoManager::capture] is called.
 //!
 //! # Showing past revisions of the document
 //!
@@ -376,31 +378,28 @@
 //! as well as show the differences between them:
 //!
 //! ```rust
-//! use yrs::{Doc, GetString, Options, ReadTxn, Text, Transact, Update, WriteTxn, XmlFragment, XmlTextPrelim};
-//! use yrs::types::Attrs;
-//! use yrs::types::text::{Diff, YChange};
-//! use yrs::updates::decoder::Decode;
-//! use yrs::updates::encoder::{Encoder, EncoderV1};
+//! use yrs::{Doc, Options, Update};
+//! use yrs::lib0::{Decode, Encoder, EncoderV1};
+//! use yrs::node::Attrs;
 //!
-//! let doc = Doc::with_options(Options {
+//! let mut doc = Doc::with_options(Options {
 //!     skip_gc: true,  // in order to support revisions we cannot garbage collect deleted blocks
 //!     ..Options::default()
 //! });
 //! let mut txn = doc.transact_mut();
-//! let f = txn.get_or_insert_xml_fragment("article");
-//! let text = f.insert(&mut txn, 0, XmlTextPrelim::new(""));
 //!
 //! const INIT: &str = "hello world";
-//! text.push(&mut txn, INIT);
+//! txn.node_mut("article").unwrap().push_text(INIT);
 //!
 //! // save current state of the document: "hello world"
 //! let rev = txn.snapshot();
 //!
 //! // change document state
 //! let italic = Attrs::from([("i".into(), true.into())]);
-//! text.format(&mut txn, 6, 5, italic.clone());
-//! text.remove_range(&mut txn, 2, 3);
-//! assert_eq!(text.get_string(&txn), "he <i>world</i>");
+//! let mut text = txn.node_mut("article").unwrap();
+//! text.format(6, 5, &italic);
+//! text.remove(2, 3);
+//! assert_eq!(text.format_xml().to_string(), "he <i>world</i>");
 //!
 //! // encode past version of the document
 //! let mut encoder = EncoderV1::new();
@@ -408,13 +407,11 @@
 //! let update = encoder.to_vec();
 //!
 //! // restore the past state
-//! let doc = Doc::new();
+//! let mut doc = Doc::new();
 //! let mut txn = doc.transact_mut();
-//! let f = txn.get_or_insert_xml_fragment("article");
-//! txn.apply_update(Update::decode_v1(&update).unwrap());
-//! let text = f.get(&mut txn, 0).unwrap().into_xml_text().unwrap();
+//! txn.apply_update(Update::decode_v1(&update).unwrap()).unwrap();
 //!
-//! assert_eq!(text.get_string(&txn), INIT);
+//! assert_eq!(txn.node("article").unwrap().to_string(), INIT);
 //! ```
 //!
 //! Keep in mind that an update created from past snapshot via [TransactionMut::encode_state_from_snapshot]
@@ -440,7 +437,7 @@
 //!   to make conflict resolution algorithm deterministic.
 //! - Yrs also provides support fo XML nodes in form of [XmlElementRef], [XmlTextRef] and [XmlFragmentRef].
 //!
-//! Underneath all of these types are represented by the same abstract [types::Branch] type. Each
+//! Underneath all of these types are represented by the same abstract [node::Node] type. Each
 //! branch is always capable of working as both indexed sequence of elements and a map. In practice
 //! specialized shared types are actually projections over branch type and can be used interchangeably
 //! if needed, i.e.: [XmlElementRef] can be also interpreted as [MapRef], in which case the collection
@@ -473,69 +470,70 @@
 //! replicas living on other peers. This is possible via hooks:
 //!
 //! ```rust
-//! use yrs::{Array, ArrayRef, ClientID, Doc, Hook, MapPrelim, ReadTxn, RootRef, SharedRef, Transact, Update};
-//! use yrs::types::ToJson;
-//! use yrs::updates::decoder::Decode;
+//! use yrs::{Delta, Doc, NodeID, Update};
+//! use yrs::lib0::Decode;
 //!
-//! // create a logical identifier to a root type
-//! let root = ArrayRef::root("root");
+//! // root nodes are identified by their name
+//! let root = NodeID::from("root");
 //!
-//! let local = Doc::with_client_id(1);
-//! let local_array = root.get_or_create(&mut local.transact_mut());
-//! assert_eq!(local_array.hook(), Hook::from(root.clone())); // another way to get hook for existing type
+//! let mut local = Doc::with_client_id(1);
+//! let nested = local
+//!     .transact_mut()
+//!     .node_mut(root)
+//!     .unwrap()
+//!     .push_back(Delta::new().insert_attr("key", "old"))
+//!     .node_id()
+//!     .unwrap(); // logical identifier of a nested node
 //!
-//! let local_map = local_array.push_back(&mut local.transact_mut(), MapPrelim::from([("key", "old")]));
-//! let nested = local_map.hook(); // logical identifier to a nested shared type
-//!
-//! let remote = Doc::with_client_id(2);
-//! let remote_array = root.get_or_create(&mut local.transact_mut());
+//! let mut remote = Doc::with_client_id(2);
 //! // we haven't synchronized yet, so nested element doesn't exist on remote
-//! assert!(nested.get(&remote.transact()).is_none());
+//! assert!(remote.transact().node(nested.clone()).is_none());
 //!
 //! // synchronize the changes
 //! {
 //!     let mut txn = remote.transact_mut();
 //!     let update = local.transact().encode_state_as_update_v1(&txn.state_vector());
-//!     txn.apply_update(Update::decode_v1(&update).unwrap());
+//!     txn.apply_update(Update::decode_v1(&update).unwrap()).unwrap();
 //! }
 //!
-//! // after synchronizing, we can now instantiate instance of the same logical type
-//! let remote_map = nested.get(&remote.transact()).unwrap();
-//! assert_eq!(local_map.hook(), remote_map.hook());
-//! assert_eq!(local_map.to_json(&local.transact()), remote_map.to_json(&remote.transact()));
+//! // after synchronizing, we can now access the same logical node on the remote peer
+//! let (local_txn, remote_txn) = (local.transact(), remote.transact());
+//! let local_map = local_txn.node(nested.clone()).unwrap();
+//! let remote_map = remote_txn.node(nested).unwrap();
+//! assert_eq!(local_map.id(), remote_map.id());
+//! assert_eq!(local_map.to_json(), remote_map.to_json());
 //! ```
 //!
 //! Logical references are serializable. They also can help to avoid segfaults in cases when we hold
 //! an unsafe reference to a nested collection that has been already deleted by concurrent operation.
 //!
-//! # Transaction event lifecycle
+//! # Observing changes
 //!
-//! Yrs provides a variety of lifecycle events, which enable users to react on various situations
-//! and changes performed. Some of these events are used by Yrs own features (e.g. [UndoManager]).
-//! They are always triggered once performed update is committed by dropping or
-//! [committing](TransactionMut::commit) a read-write transaction.
+//! Changes made by a read-write transaction are reported when it's committed: [Transaction::commit]
+//! takes a [Reporter], which picks the data it needs from the transaction's change set. Reporters
+//! can be combined as tuples.
 //!
-//! An order in which these updates are fired is as follows:
+//! Some of the Yrs own features (e.g. [UndoManager]) are reporters too.
 //!
-//! 1. Observers on updated shared types: [TextRef::observe], [ArrayRef::observe], [MapRef::observe],
-//!    [XmlTextRef::observe], [XmlFragmentRef::observe] and [XmlElementRef::observe].
-//! 2. [Deep observers](DeepObservable::observe_deep) (special kind of observers that are bubbled up
-//!    from nested shared types through their parent collections hierarchy).
-//! 3. After transaction callbacks: [Doc::observe_after_transaction].
-//! 4. After transaction cleanup callbacks (moment after all changes performed by transaction have
-//!    been compressed an integrated into document store): [Doc::observe_transaction_cleanup].
-//! 5. Update callbacks: [Doc::observe_update_v1] and [Doc::observe_update_v2]. Useful when we want
-//!    to encode and propagate incremental changes made by transaction to other peers.
-//! 6. Sub-document change callbacks: [Doc::observe_subdocs].
+//! Commit calls a reporter in the following order:
 //!
-//! # Update encoding v1 vs. v2
+//! 1. Storages are filled and [Reporter::committing] is called, before deleted content is garbage
+//!    collected. This is where deltas of the transaction ([Transaction::delta]) should be read.
+//! 2. [Reporter::keep] is asked which nodes must keep their deleted content from being GC'ed.
+//! 3. After GC and block squashing, the `encoder` receives the transaction's update.
+//! 4. [Reporter::committed] is called last, while the transaction state is still available.
 //!
-//! Yrs ships with so called lib0 encoding, which offers two different variants, both of which are
+//! [NoReporter] doesn't collect anything. A read-write transaction which is dropped without being
+//! committed explicitly is committed with [NoReporter].
+//!
+//! # Update lib0 v1 vs. v2
+//!
+//! Yrs ships with so called lib0 codecs, which offers two different variants, both of which are
 //! compatible with [Yjs](https://docs.yjs.dev/) and can be used to bridge between applications
 //! written in different languages using Yrs underneath. They offer a highly compact format,
-//! that aims to produce small binary payload size and high encoding/decoding speed.
+//! that aims to produce small binary payload size and high lib0/decoding speed.
 //!
-//! V1 encoding is the default one and should be preferred most of the time. V2 encoding aims to
+//! V1 lib0 is the default one and should be preferred most of the time. V2 lib0 aims to
 //! perform payload size optimizations whenever multiple updates are being encoded and passed
 //! together (e.g. when you want to serialize an entire document state), however for small updates
 //! (e.g. sending individual user keystrokes) V2 may turn out to be less optimal than its V1
@@ -550,27 +548,73 @@
 //! or cursor position, but without the overhead of keeping metadata necessary for conflict
 //! resolution.
 //!
+//! [sync::Awareness] is a trait over a storage of per-client states. [sync::awareness::AwarenessMap]
+//! is a ready-to-use implementation, but you can implement it over your own storage.
+//! Awareness doesn't emit events: [sync::Awareness::apply_update] returns a
+//! [sync::awareness::AwarenessUpdateSummary] describing which clients were added, updated or removed:
+//!
+//! ```rust
+//! use yrs::{any, Any, ClientID};
+//! use yrs::lib0::{Decode, Encode};
+//! use yrs::sync::{Awareness, AwarenessUpdate};
+//! use yrs::sync::awareness::AwarenessMap;
+//!
+//! let alice_id = ClientID::new(1);
+//! let bob_id = ClientID::new(2);
+//! let mut alice = AwarenessMap::<Any>::new();
+//! let mut bob = AwarenessMap::<Any>::new();
+//!
+//! // set the local state and send it to remote peers
+//! alice.insert_state(alice_id, any!({ "name": "Alice", "cursor": 5 }));
+//! let bytes = alice.update().unwrap().encode_v1();
+//!
+//! // apply the update on the remote peer and check what has changed
+//! let update = AwarenessUpdate::decode_v1(&bytes).unwrap();
+//! let summary = bob.apply_update(bob_id, update).unwrap();
+//! assert_eq!(summary.added, vec![alice_id]);
+//! assert_eq!(bob.state(alice_id).unwrap().data, Some(any!({ "name": "Alice", "cursor": 5 })));
+//!
+//! // before disconnecting, clear the local state and broadcast it explicitly
+//! // (`update()` only includes clients that still have a state)
+//! alice.remove_state(alice_id);
+//! let update = alice.update_with_clients([alice_id]).unwrap();
+//! let summary = bob.apply_update(bob_id, update).unwrap();
+//! assert_eq!(summary.removed, vec![alice_id]);
+//! ```
+//!
 //! [sync::Awareness] together with [Doc] updates combined create basis of y-sync [sync::Protocol].
 //! It's used by most of the network providers in Yjs/Yrs ecosystem and enables universal way of
 //! communicating between different systems.
 //!
 //! In its core y-sync protocol can operate as a simple state machine that serves exchanging and
-//! responding to different message types described by the protocol. The [sync::DefaultProtocol]
-//! provides all the message handlers necessary to make basic communication possible.
-//!
-//! y-sync protocol is extensible leaves a space for the users to define their own messages if
-//! necessary:
+//! responding to different message types described by the protocol. [sync::Protocol] is
+//! implemented for every type that is [sync::Awareness] and gives access to a corresponding [Doc].
+//! [sync::protocol::DefaultProtocol] bundles a [Doc] with an awareness state:
 //!
 //! ```rust
-//! use yrs::sync::{Awareness, Message, Protocol, Error};
+//! use yrs::{Any, any, ClientID, Doc};
+//! use yrs::lib0::{Encode, Encoder, EncoderV1};
+//! use yrs::sync::{Awareness, Protocol};
+//! use yrs::sync::protocol::DefaultProtocol;
 //!
-//! struct MyProtocol;
-//! impl Protocol for MyProtocol {
-//!     fn missing_handle(&self, awareness: &mut Awareness, tag: u8, data: Vec<u8>) -> Result<Option<Message>, Error> {
-//!         // you can not only override existing message handlers but also define your own
-//!         Ok(Some(Message::Custom(tag, data))) // echo
-//!     }
+//! let mut server = DefaultProtocol::<Any>::new(Doc::with_client_id(1));
+//! let mut client = DefaultProtocol::<Any>::new(Doc::with_client_id(2));
+//!
+//! server.as_mut().transact_mut().node_mut("text").unwrap().insert_text(0, "hello");
+//! client.set_state(any!({ "name": "Bob" }));
+//!
+//! // client initiates the connection: sends its state vector (SyncStep1) and awareness state
+//! let mut encoder = EncoderV1::new();
+//! client.start(&mut encoder).unwrap();
+//!
+//! // server applies the awareness update and replies with missing document updates (SyncStep2)
+//! let replies = server.handle(&encoder.to_vec()).unwrap();
+//! for reply in replies {
+//!     client.handle(&reply.encode_v1()).unwrap();
 //! }
+//!
+//! assert_eq!(client.as_ref().transact().node("text").unwrap().to_string(), "hello");
+//! assert_eq!(server.state(ClientID::new(2)).unwrap().data, Some(any!({ "name": "Bob" })));
 //! ```
 //!
 //! # Querying document state
@@ -580,25 +624,21 @@
 //! the document state in a way similar to [JSONPath](https://en.wikipedia.org/wiki/JSONPath):
 //!
 //! ```rust
-//! use yrs::{any, Array, ArrayPrelim, Doc, In, JsonPath, JsonPathEval, Map, MapPrelim, Out, Transact, WriteTxn};
+//! use yrs::{any, Delta, Doc, JsonPath, JsonPathEval, Out};
 //!
-//! let doc = Doc::new();
+//! let mut doc = Doc::new();
 //! let mut txn = doc.transact_mut();
-//! let users = txn.get_or_insert_array("users");
 //!
 //! // populate the document with some data to query
-//! users.insert(&mut txn, 0, MapPrelim::from([
-//!     ("name".to_string(), In::Any(any!("Alice"))),
-//!     ("surname".into(), In::Any(any!("Smith"))),
-//!     ("age".into(), In::Any(any!(25))),
-//!     (
-//!         "friends".into(),
-//!         In::from(ArrayPrelim::from([
-//!             any!({ "name": "Bob", "nick": "boreas" }),
-//!             any!({ "nick": "crocodile91" }),
-//!         ])),
-//!     ),
-//! ]));
+//! let friends = Delta::new()
+//!     .insert(any!({ "name": "Bob", "nick": "boreas" }))
+//!     .insert(any!({ "nick": "crocodile91" }));
+//! let alice = Delta::new()
+//!     .insert_attr("name", "Alice")
+//!     .insert_attr("surname", "Smith")
+//!     .insert_attr("age", 25)
+//!     .insert_attr("friends", friends);
+//! txn.node_mut("users").unwrap().insert(0, alice);
 //!
 //! let query = JsonPath::parse("$.users..friends.*.nick").unwrap();
 //! let values: Vec<Out> = txn.json_path(&query).collect();
@@ -616,39 +656,38 @@ mod alt;
 pub mod block;
 mod block_store;
 pub mod doc;
-mod event;
+mod formatter;
 mod id_map;
 mod id_set;
-mod store;
 mod transaction;
-pub mod types;
 mod update;
-pub mod updates;
 mod utils;
 
 pub mod any;
 pub mod atomic;
-mod block_iter;
-pub mod branch;
-pub mod encoding;
-pub mod error;
+mod cursor;
+mod delta;
 mod gc;
 mod ids;
 mod input;
 pub mod iter;
 pub mod json_path;
-pub mod observer;
+pub mod lib0;
+mod meta;
+pub mod node;
+mod node_ref;
 mod out;
+mod reporter;
 mod slice;
 mod state_vector;
 mod sticky_index;
 pub mod sync;
-#[cfg(test)]
-mod test_utils;
-#[cfg(test)]
-mod tests;
+#[doc(hidden)]
+pub mod test_utils;
 mod transact;
 pub mod undo;
+#[cfg(feature = "weak")]
+mod weak;
 
 pub use crate::alt::{
     diff_updates_v1, diff_updates_v2, encode_state_vector_from_update_v1,
@@ -656,64 +695,45 @@ pub use crate::alt::{
 };
 pub use crate::any::{Any, Number};
 pub use crate::block::ClientID;
+use crate::block::ContentKind;
 pub use crate::block::ID;
-pub use crate::branch::BranchID;
-pub use crate::branch::Hook;
-pub use crate::branch::Nested;
-pub use crate::branch::Root;
+pub use crate::delta::{AttrOp, Attribute, Attribution, Delta, Op};
 pub use crate::doc::Doc;
 pub use crate::doc::OffsetKind;
 pub use crate::doc::Options;
-pub use crate::event::{SubdocsEvent, SubdocsEventIter, TransactionCleanupEvent, UpdateEvent};
+pub use crate::formatter::{
+    AttrValue, AttributeValue, AttributedFragment, AttributedFragmentKind, AttributionsFormatter,
+    DefaultFormatter, DeltaFormatter, DiffFormatter, RenderMode, SnapshotFormatter,
+};
 pub use crate::id_map::{AttrRange, ContentAttribute, ContentAttributes, Diff, IdMap};
 pub use crate::id_set::IdSet;
 pub use crate::input::In;
 pub use crate::json_path::{JsonPath, JsonPathEval};
-pub use crate::observer::Observer;
+pub use crate::meta::{ContentIds, ContentMap};
+pub use crate::node::NodeID;
+pub use crate::node_ref::DeltaOptions;
+pub use crate::node_ref::Formatted;
+pub use crate::node_ref::Modified;
+pub use crate::node_ref::NodeRef;
 pub use crate::out::Out;
+pub use crate::reporter::{NoReporter, Reporter};
 pub use crate::state_vector::Snapshot;
 pub use crate::state_vector::StateVector;
 pub use crate::sticky_index::Assoc;
 pub use crate::sticky_index::IndexScope;
-pub use crate::sticky_index::IndexedSequence;
 pub use crate::sticky_index::Offset;
 pub use crate::sticky_index::StickyIndex;
-pub use crate::store::Store;
-pub use crate::transact::{
-    AcquireTransaction, AcquireTransactionMut, AsyncTransact, Transact, TransactionAcqError,
-};
+pub use crate::transact::TransactionAcqError;
+pub use crate::transaction::DocHandle;
 pub use crate::transaction::Origin;
-pub use crate::transaction::ReadTxn;
 pub use crate::transaction::RootRefs;
+pub use crate::transaction::Subdocs;
 pub use crate::transaction::Transaction;
 pub use crate::transaction::TransactionMut;
-pub use crate::transaction::WriteTxn;
-pub use crate::types::array::Array;
-pub use crate::types::array::ArrayPrelim;
-pub use crate::types::array::ArrayRef;
-pub use crate::types::map::Map;
-pub use crate::types::map::MapPrelim;
-pub use crate::types::map::MapRef;
-pub use crate::types::text::Text;
-pub use crate::types::text::TextPrelim;
-pub use crate::types::text::TextRef;
-#[cfg(feature = "weak")]
-pub use crate::types::weak::{Quotable, WeakPrelim, WeakRef};
-pub use crate::types::xml::Xml;
-pub use crate::types::xml::XmlElementPrelim;
-pub use crate::types::xml::XmlElementRef;
-pub use crate::types::xml::XmlFragment;
-pub use crate::types::xml::XmlFragmentPrelim;
-pub use crate::types::xml::XmlFragmentRef;
-pub use crate::types::xml::XmlOut;
-pub use crate::types::xml::XmlTextPrelim;
-pub use crate::types::xml::XmlTextRef;
-pub use crate::types::DeepObservable;
-pub use crate::types::GetString;
-pub use crate::types::Observable;
-pub use crate::types::RootRef;
-pub use crate::types::SharedRef;
+pub use crate::transaction::TransactionState;
 pub use crate::update::Update;
+#[cfg(feature = "weak")]
+pub use crate::weak::{LinkSource, Quotable, QuoteError, Unquote};
 
 #[deprecated(since = "0.19.0", note = "Use `yrs::Out` instead")]
 pub type Value = Out;
@@ -776,4 +796,16 @@ pub fn uuid_v4_from(value: u128) -> Uuid {
     dst[35] = HEX[(src[15] & 0x0f) as usize];
     let str: &str = unsafe { std::str::from_utf8_unchecked(&dst) };
     str.into()
+}
+
+pub type Result<T, E = Box<Error>> = std::result::Result<T, E>;
+
+#[derive(thiserror::Error, Debug)]
+pub enum Error {
+    #[error(transparent)]
+    Lib0(#[from] lib0::Error),
+    #[error("GC needs to be turned off")]
+    Gc,
+    #[error("invalid parent: block {parent} should be of type node, but was {kind:?}")]
+    InvalidParent { parent: ID, kind: ContentKind },
 }

@@ -7,28 +7,135 @@ use fastrand::Rng;
 
 use crate::block::{Block, ClientID};
 use crate::block_store::ClientBlockList;
-use crate::encoding::read::{Cursor, Read};
-use crate::encoding::write::Write;
-use crate::transaction::ReadTxn;
+use crate::lib0::{Cursor, Decode, Decoder, DecoderV1, Encode, Encoder, EncoderV1, Read, Write};
+use crate::node::NodePtr;
 use crate::update::BlockSet;
-use crate::updates::decoder::{Decode, Decoder, DecoderV1};
-use crate::updates::encoder::{Encode, Encoder, EncoderV1};
-use crate::{Doc, Options, StateVector, Store, Transact, Update};
+use crate::{
+    Doc, IdSet, Modified, Options, Reporter, StateVector, Subdocs, Transaction, TransactionMut,
+    Update,
+};
 
 pub const EXCHANGE_UPDATES_ORIGIN: &str = "exchange_updates";
 
-pub fn exchange_updates(docs: &[&Doc]) {
+/// Requests every storage, with an encoder of choice.
+pub struct Report<E> {
+    pub encoder: E,
+    pub inserts: IdSet,
+    pub deletes: IdSet,
+    pub modified: Modified,
+    pub parents: Vec<NodePtr>,
+    pub before: StateVector,
+    pub after: StateVector,
+    pub subdocs: Subdocs,
+}
+
+impl<E> Report<E> {
+    pub fn new(encoder: E) -> Self {
+        Report {
+            encoder,
+            inserts: IdSet::new(),
+            deletes: IdSet::new(),
+            modified: Modified::new(),
+            parents: Vec::new(),
+            before: StateVector::default(),
+            after: StateVector::default(),
+            subdocs: Subdocs::default(),
+        }
+    }
+}
+
+impl<E: Encoder> Reporter for Report<E> {
+    type Encoder = E;
+
+    fn encoder(&mut self) -> Option<&mut E> {
+        Some(&mut self.encoder)
+    }
+    fn inserts(&mut self) -> Option<&mut IdSet> {
+        Some(&mut self.inserts)
+    }
+    fn deletes(&mut self) -> Option<&mut IdSet> {
+        Some(&mut self.deletes)
+    }
+    fn modified(&mut self) -> Option<&mut Modified> {
+        Some(&mut self.modified)
+    }
+    fn changed_parent_types(&mut self) -> Option<&mut Vec<NodePtr>> {
+        Some(&mut self.parents)
+    }
+    fn before_state(&mut self) -> Option<&mut StateVector> {
+        Some(&mut self.before)
+    }
+    fn after_state(&mut self) -> Option<&mut StateVector> {
+        Some(&mut self.after)
+    }
+    fn subdocs(&mut self) -> Option<&mut Subdocs> {
+        Some(&mut self.subdocs)
+    }
+}
+
+/// Calls a closure with the committing transaction (before GC).
+pub struct OnCommit<F>(F);
+
+pub fn on_commit<F: FnMut(&Transaction<&Doc>)>(f: F) -> OnCommit<F> {
+    OnCommit(f)
+}
+
+impl<F: FnMut(&Transaction<&Doc>)> Reporter for OnCommit<F> {
+    type Encoder = EncoderV1;
+
+    fn committing(&mut self, txn: &Transaction<&Doc>) {
+        (self.0)(txn)
+    }
+}
+
+/// Calls a closure with the committed transaction (after GC).
+pub struct OnCommitted<F>(F);
+
+pub fn on_committed<F: FnMut(&Transaction<&Doc>)>(f: F) -> OnCommitted<F> {
+    OnCommitted(f)
+}
+
+impl<F: FnMut(&Transaction<&Doc>)> Reporter for OnCommitted<F> {
+    type Encoder = EncoderV1;
+
+    fn committed(&mut self, txn: &Transaction<&Doc>) {
+        (self.0)(txn)
+    }
+}
+
+/// Creates a copy of a `doc` with all of its content - a port of Yjs `cloneDoc`.
+pub fn clone_doc(doc: &Doc, options: Option<Options>) -> Doc {
+    let update = doc
+        .transact()
+        .encode_state_as_update_v1(&StateVector::default());
+    let mut clone = Doc::with_options(options.unwrap_or_default());
+    clone
+        .transact_mut()
+        .apply_update(crate::Update::decode_v1(&update).unwrap())
+        .unwrap();
+    clone
+}
+
+/// An [crate::AttributionsFormatter] attributing `ids` with empty attribute lists.
+pub fn attribute_all(ids: &crate::ContentIds) -> crate::AttributionsFormatter {
+    let map = crate::ContentMap::from_content_ids(ids, vec![], vec![]);
+    crate::AttributionsFormatter::new(&map)
+}
+
+pub fn exchange_updates(docs: &mut [&mut Doc]) {
     for i in 0..docs.len() {
         for j in 0..docs.len() {
             if i != j {
-                let a = docs[i];
-                let ta = a.transact();
-                let b = docs[j];
-                let mut tb = b.transact_mut_with(EXCHANGE_UPDATES_ORIGIN);
-
-                let sv = tb.state_vector().encode_v1();
-                let update = ta.encode_diff_v1(&StateVector::decode_v1(sv.as_slice()).unwrap());
-                let update = Update::decode_v1(update.as_slice()).unwrap();
+                let sv = {
+                    let tb = docs[j].transact();
+                    tb.state_vector().encode_v1()
+                };
+                let update = {
+                    let ta = docs[i].transact();
+                    let update = ta.encode_diff_v1(&StateVector::decode_v1(sv.as_slice()).unwrap());
+                    Update::decode_v1(update.as_slice()).unwrap()
+                };
+                let mut tb = docs[j].transact_mut_with(EXCHANGE_UPDATES_ORIGIN);
                 tb.apply_update(update).unwrap();
             }
         }
@@ -41,7 +148,7 @@ const MSG_SYNC_UPDATE: usize = 2;
 
 pub fn run_scenario<F>(mut seed: u64, mods: &[F], users: usize, iterations: usize)
 where
-    F: Fn(&mut Doc, &mut Rng),
+    F: Fn(&mut TransactionMut, &mut Rng),
 {
     if seed == 0 {
         seed = fastrand::get_seed();
@@ -73,7 +180,14 @@ where
             let peer = &mut inner.peers[idx];
             let test = rng.choice(mods).unwrap();
             let mut peer_state = peer.state();
-            test(&mut peer_state.doc, rng);
+            let mut txn = peer_state.doc.transact_mut();
+            test(&mut txn, rng);
+            let mut r = Report::new(EncoderV1::new());
+            txn.commit(&mut r);
+            let update = r.encoder.to_vec();
+            if !update.is_empty() {
+                peer.outbox.lock().unwrap().push_back(update);
+            }
         };
         tc.broadcast_pending();
     }
@@ -128,9 +242,10 @@ impl TestConnector {
         let mut tc = Self::with_rng(rng);
         for client_id in 0..peer_num {
             let peer = tc.create_peer(ClientID::new(client_id));
-            let peer_state = peer.state();
-            peer_state.doc.get_or_insert_text("text");
-            peer_state.doc.get_or_insert_map("map");
+            let mut peer_state = peer.state();
+            let mut txn = peer_state.doc.transact_mut();
+            txn.node_mut("text");
+            txn.node_mut("map");
         }
         tc.sync_all();
         tc
@@ -144,21 +259,6 @@ impl TestConnector {
         } else {
             let rc = self.0.clone();
             let instance = TestPeer::new(client_id);
-            {
-                let outbox = instance.outbox.clone();
-                let peer_state = instance.state();
-
-                peer_state
-                    .doc
-                    .observe_update_v1("sub", move |tx, e| {
-                        if tx.origin != Some(EXCHANGE_UPDATES_ORIGIN.into()) {
-                            // only local
-                            let mut outbox = outbox.lock().unwrap();
-                            outbox.push_back(e.update.clone());
-                        }
-                    })
-                    .unwrap()
-            };
             let mut inner = rc.lock().unwrap();
             let idx = inner.peers.len();
             inner.peers.push(instance);
@@ -446,11 +546,11 @@ impl TestConnector {
         for i in 0..(inner.peers.len() - 1) {
             let p1 = inner.peers[i].state();
             let p2 = inner.peers[i + 1].state();
-            let a = p1.doc.transact_mut();
-            let b = p2.doc.transact_mut();
+            let a = p1.doc.transact();
+            let b = p2.doc.transact();
 
-            let astore = a.store();
-            let bstore = b.store();
+            let astore = a.doc();
+            let bstore = b.doc();
             let mut all_clients = BTreeSet::new();
             for (&client, _) in astore.blocks.iter() {
                 all_clients.insert(client);
@@ -465,12 +565,12 @@ impl TestConnector {
                 let bl = block_runs(bstore.blocks.get_client(&client).unwrap());
                 assert_eq!(al, bl, "block store mismatch for client {:?}", client);
             }
-            assert_eq!(astore.pending, bstore.pending);
-            assert_eq!(astore.pending_ds, bstore.pending_ds);
+            assert_eq!(astore.pending_update(), bstore.pending_update());
+            assert_eq!(astore.pending_ds(), bstore.pending_ds());
         }
     }
 
-    pub fn peers(&self) -> Peers {
+    pub fn peers(&self) -> Peers<'_> {
         let inner = self.0.lock().unwrap();
         Peers::new(inner)
     }
@@ -560,7 +660,7 @@ impl TestPeer {
         }
     }
 
-    fn state(&self) -> MutexGuard<TestPeerState> {
+    fn state(&self) -> MutexGuard<'_, TestPeerState> {
         self.state.lock().unwrap()
     }
 
@@ -598,7 +698,7 @@ impl TestPeer {
     }
 }
 
-pub(crate) trait RngExt {
+pub trait RngExt {
     fn between(&mut self, x: u32, y: u32) -> u32;
 
     fn random_string(&mut self) -> String;
@@ -608,11 +708,7 @@ impl RngExt for Rng {
     fn between(&mut self, x: u32, y: u32) -> u32 {
         let a = x.min(y);
         let b = x.max(y);
-        if a == b {
-            a
-        } else {
-            self.u32(a..b)
-        }
+        if a == b { a } else { self.u32(a..b) }
     }
 
     fn random_string(&mut self) -> String {
@@ -624,7 +720,7 @@ impl RngExt for Rng {
     }
 }
 
-pub(crate) struct Blocks<'a> {
+pub struct Blocks<'a> {
     current_client: std::vec::IntoIter<(&'a ClientID, &'a VecDeque<Block>)>,
     current_block: Option<std::collections::vec_deque::Iter<'a, Block>>,
 }
@@ -665,20 +761,20 @@ impl<'a> Iterator for Blocks<'a> {
     }
 }
 
-impl Into<Store> for Update {
-    fn into(self) -> Store {
+impl Into<Doc> for Update {
+    fn into(self) -> Doc {
         use crate::doc::Options;
 
-        let mut store = Store::new(&Options::with_client_id(ClientID::new(0)));
+        let mut doc = Doc::with_options(Options::with_client_id(ClientID::new(0)));
         for (_, vec) in self.blocks.clients {
             for block in vec {
                 if let Block::Item(block) = block {
-                    store.blocks.push(Block::Item(block));
+                    doc.blocks.push(Block::Item(block));
                 } else {
                     panic!("Cannot convert Update into block store - Skip block detected");
                 }
             }
         }
-        store
+        doc
     }
 }

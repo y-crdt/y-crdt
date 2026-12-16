@@ -1,5 +1,6 @@
 use crate::block::{Block, ClientID};
-use crate::{IdSet, Store, TransactionMut, ID};
+use crate::transaction::TransactionState;
+use crate::{Doc, ID, IdSet};
 use std::collections::HashMap;
 
 #[derive(Default)]
@@ -9,26 +10,26 @@ pub(crate) struct GCCollector {
 
 impl GCCollector {
     /// Garbage collect all blocks deleted within current transaction scope.
-    pub fn collect(txn: &mut TransactionMut) {
+    pub fn collect(doc: &mut Doc, state: &TransactionState) {
         let mut gc = Self::default();
-        gc.mark_in_scope(&mut txn.store, None, &txn.delete_set);
-        gc.collect_marked(txn);
+        gc.mark_in_scope(doc, None, &state.delete_set);
+        gc.collect_marked(doc);
     }
 
     /// Garbage collect all deleted blocks from current transaction's document store.
-    pub fn collect_all(txn: &mut TransactionMut, delete_set: Option<&IdSet>) {
+    pub fn collect_all(doc: &mut Doc, state: &mut TransactionState, delete_set: Option<&IdSet>) {
         let mut gc = Self::default();
         match delete_set {
-            None => gc.mark_all(txn),
-            Some(ds) => gc.mark_in_scope(&mut txn.store, Some(&mut txn.merge_blocks), ds),
+            None => gc.mark_all(doc, state),
+            Some(ds) => gc.mark_in_scope(doc, Some(&mut state.merge_blocks), ds),
         }
-        gc.collect_marked(txn);
+        gc.collect_marked(doc);
     }
 
     /// Mark deleted items based on a provided delete set.
     fn mark_in_scope(
         &mut self,
-        store: &mut Store,
+        store: &mut Doc,
         mut merge_blocks: Option<&mut Vec<ID>>,
         delete_set: &IdSet,
     ) {
@@ -62,15 +63,15 @@ impl GCCollector {
         }
     }
 
-    fn mark_all(&mut self, txn: &mut TransactionMut) {
-        for (_, client_blocks) in txn.store.blocks.iter_mut() {
+    fn mark_all(&mut self, doc: &mut Doc, state: &mut TransactionState) {
+        for (_, client_blocks) in doc.blocks.iter_mut() {
             for mut block in client_blocks.iter() {
                 if let Block::Item(item) = block.as_mut() {
                     if item.is_deleted() {
                         if !item.info.is_keep() {
                             item.gc(self, false);
                         }
-                        txn.merge_blocks.push(item.id);
+                        state.merge_blocks.push(item.id);
                     }
                 }
             }
@@ -84,9 +85,9 @@ impl GCCollector {
     }
 
     /// Garbage collects all items marked for GC.
-    fn collect_marked(self, txn: &mut TransactionMut) {
+    fn collect_marked(self, doc: &mut Doc) {
         for (client_id, clocks) in self.marked.into_iter() {
-            let client = txn.store.blocks.get_client_blocks_mut(client_id);
+            let client = doc.blocks.get_client_blocks_mut(client_id);
             for clock in clocks {
                 if let Some(index) = client.find_index(clock) {
                     let block = unsafe { client.get(index).unwrap_unchecked() }.as_mut();
