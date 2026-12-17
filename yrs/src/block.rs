@@ -1579,15 +1579,20 @@ impl Item {
     }
 }
 
-#[derive(PartialEq, PartialOrd, Eq, Ord, Debug, Clone)]
+/// A string block's content. Bytes `[0, start)` of `content` are dead: a split that copied the
+/// (smaller) left side away left them behind while this value kept the buffer. The live string is
+/// `content[start..]`, and every reader goes through [SplittableString::as_str] (or `Deref`), so
+/// the dead prefix is never observable. After every split the buffer is at most 2x the live
+/// bytes, dead prefix and spare capacity included (see [SplittableString::compact_if_sparse]).
 pub struct SplittableString {
     content: SmallString<[u8; 8]>,
+    start: usize,
 }
 
 impl SplittableString {
     #[inline(always)]
     pub fn len_utf8(&self) -> usize {
-        self.content.len()
+        self.content.len() - self.start
     }
 
     #[inline(always)]
@@ -1597,7 +1602,32 @@ impl SplittableString {
 
     #[inline(always)]
     pub fn as_str(&self) -> &str {
-        self.content.as_str()
+        &self.content.as_str()[self.start..]
+    }
+
+    /// Re-stores the live bytes at exact size (and resets `start` to 0) when the heap buffer's
+    /// capacity exceeds 2x the live bytes, whether the excess is a dead prefix (the left side was
+    /// split off) or a truncated tail (the right side was split off). This keeps every string
+    /// within 2x its live bytes.
+    ///
+    /// Amortised cost: a compaction runs only when `live * 2 < capacity`, and the new buffer has
+    /// capacity `live`, so each compaction at least halves the buffer. Over a run of splits the
+    /// copies are therefore bounded by `cap/2 + cap/4 + ... < cap`: O(bytes), not
+    /// O(splits x bytes). `push_str` (squashing) can regrow the buffer to 2x, so appends and
+    /// splits that alternate right at that boundary may copy the string once per append, which is
+    /// no more than the old copy-both-sides split cost.
+    fn compact_if_sparse(&mut self) {
+        let live = self.len_utf8();
+        let sparse = if self.content.spilled() {
+            live * 2 < self.content.capacity()
+        } else {
+            // inline (at most 8 bytes): nothing to free, only keep `start` small
+            self.start > live
+        };
+        if sparse {
+            self.content = SmallString::from_str(self.as_str());
+            self.start = 0;
+        }
     }
 
     /// Maps given offset onto block offset. This means, that given an `offset` provided
@@ -1611,7 +1641,7 @@ impl SplittableString {
                 let mut i = 0;
                 // since this offset is used to splitting later on - and we can only split entire
                 // characters - we're computing by characters
-                for c in self.content.chars() {
+                for c in self.as_str().chars() {
                     if remaining == 0 {
                         break;
                     }
@@ -1631,7 +1661,7 @@ impl SplittableString {
             OffsetKind::Bytes => {
                 let mut remaining = block_offset;
                 let mut i = 0;
-                for c in self.content.chars() {
+                for c in self.as_str().chars() {
                     if remaining == 0 {
                         break;
                     }
@@ -1643,35 +1673,87 @@ impl SplittableString {
         }
     }
 
+    /// Appends `str` after the live bytes.
     pub fn push_str(&mut self, str: &str) {
         self.content.push_str(str);
+    }
+}
+
+// A clone holds only the live bytes, at exact size, with `start` 0.
+impl Clone for SplittableString {
+    fn clone(&self) -> Self {
+        SplittableString {
+            content: SmallString::from_str(self.as_str()),
+            start: 0,
+        }
+    }
+}
+
+// Comparisons and Debug look at the live string only (as the derived impls on `content` did
+// before the `start` offset existed); Debug output is unchanged.
+impl PartialEq for SplittableString {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for SplittableString {}
+
+impl PartialOrd for SplittableString {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SplittableString {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
+impl std::fmt::Debug for SplittableString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SplittableString")
+            .field("content", &self.as_str())
+            .finish()
     }
 }
 
 impl std::fmt::Display for SplittableString {
     #[inline(always)]
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.content.fmt(f)
+        std::fmt::Display::fmt(self.as_str(), f)
     }
 }
 
 impl Into<SmallString<[u8; 8]>> for SplittableString {
     #[inline(always)]
     fn into(self) -> SmallString<[u8; 8]> {
-        self.content
+        if self.start == 0 {
+            self.content
+        } else {
+            SmallString::from_str(self.as_str())
+        }
     }
 }
 
 impl Into<Box<str>> for SplittableString {
     #[inline(always)]
     fn into(self) -> Box<str> {
-        self.content.into_string().into_boxed_str()
+        if self.start == 0 {
+            self.content.into_string().into_boxed_str()
+        } else {
+            Box::from(self.as_str())
+        }
     }
 }
 
 impl From<SmallString<[u8; 8]>> for SplittableString {
     fn from(content: SmallString<[u8; 8]>) -> Self {
-        SplittableString { content }
+        SplittableString { content, start: 0 }
     }
 }
 
@@ -1686,7 +1768,7 @@ impl Deref for SplittableString {
 
     #[inline(always)]
     fn deref(&self) -> &Self::Target {
-        &self.content
+        self.as_str()
     }
 }
 
@@ -2091,12 +2173,36 @@ impl ItemContent {
             }
             ItemContent::String(string) => {
                 // compute offset given in unicode code points into byte position
-                let (left, right) = split_str(&string, offset, encoding);
-                let left: SplittableString = left.as_ref().into();
-                let right: SplittableString = right.as_ref().into();
-                *self = ItemContent::String(left);
+                match split_str(&string, offset, encoding) {
+                    (Cow::Borrowed(left), Cow::Borrowed(_)) => {
+                        // Copy only the smaller side, so a split costs O(min(left, right))
+                        // bytes instead of O(left + right).
+                        let left_len = left.len();
+                        let cut = string.start + left_len;
+                        if left_len <= string.len_utf8() - left_len {
+                            // the left side is smaller: copy it; the right side takes the buffer
+                            let left = SplittableString::from(left);
+                            let mut right = std::mem::replace(string, left);
+                            right.start = cut;
+                            right.compact_if_sparse();
+                            Some(ItemContent::String(right))
+                        } else {
+                            // the right side is smaller: copy it; truncate the left in place
+                            let right = SplittableString::from(&string.content[cut..]);
+                            string.content.truncate(cut);
+                            string.compact_if_sparse();
+                            Some(ItemContent::String(right))
+                        }
+                    }
+                    (left, right) => {
+                        // offset inside a surrogate pair: both sides are new strings
+                        let left: SplittableString = left.as_ref().into();
+                        let right: SplittableString = right.as_ref().into();
+                        *self = ItemContent::String(left);
 
-                Some(ItemContent::String(right))
+                        Some(ItemContent::String(right))
+                    }
+                }
             }
             ItemContent::Deleted(len) => {
                 let right = ItemContent::Deleted(*len - offset as u32);
@@ -2444,8 +2550,11 @@ impl std::fmt::Display for ItemPtr {
 
 #[cfg(test)]
 mod test {
-    use crate::block::{split_str, SplittableString};
+    use crate::block::{split_str, ItemContent, SplittableString};
     use crate::doc::OffsetKind;
+    use crate::encoding::write::Write;
+    use crate::updates::encoder::{Encoder, EncoderV1};
+    use smallstr::SmallString;
     use std::ops::Deref;
 
     #[test]
@@ -2486,5 +2595,350 @@ mod test {
         let (a, b) = split_str(&s, 18, OffsetKind::Utf16);
         assert_eq!(a, "Zażółć gęślą jaźń\u{FFFD}");
         assert_eq!(b, "\u{FFFD}ありがとうございます");
+    }
+
+    /// Recorded from yrs 0.28.2 (main at 1496e1d), before splits kept a start offset.
+    const DELETE_SPLITS_200K_V1_FNV: u64 = 0x22f6_6e4e_4afb_044b;
+
+    /// FNV-1a 64 of `bytes`.
+    fn fnv1a64(bytes: &[u8]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in bytes {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
+    /// The deleteSplits shape: one block of 2n+10 chars, then one delete set with the n ranges
+    /// [2i+1, 2i+2). Every range splits the block's tail twice. The v1 state encoding must be
+    /// byte-identical to what yrs produced before splits kept a start offset (hash recorded then).
+    #[test]
+    fn delete_splits_shape_200k() {
+        use crate::block::{ClientID, ID};
+        use crate::transaction::ReadTxn;
+        use crate::{Doc, GetString, StateVector, Text, Transact, Update};
+
+        const N: u32 = 200_000;
+        // BMP only: each char is one UTF-16 unit, so clock i is char i.
+        const ALPHABET: [char; 8] = ['a', 'b', 'c', 'é', 'ж', '€', '女', 'z'];
+        let base: String = (0..2 * N + 10)
+            .map(|i| ALPHABET[i as usize % ALPHABET.len()])
+            .collect();
+        let doc = Doc::with_client_id(1);
+        let text = doc.get_or_insert_text("t");
+        text.insert(&mut doc.transact_mut(), 0, &base);
+
+        let mut update = Update::new();
+        for i in 0..N {
+            update
+                .delete_set
+                .insert(ID::new(ClientID::new(1), 2 * i + 1), 1);
+        }
+        let started = std::time::Instant::now();
+        doc.transact_mut().apply_update(update).unwrap();
+        let elapsed = started.elapsed();
+
+        let expected: String = base
+            .chars()
+            .enumerate()
+            .filter(|(i, _)| !(i % 2 == 1 && *i < 2 * N as usize))
+            .map(|(_, c)| c)
+            .collect();
+        let txn = doc.transact();
+        assert_eq!(text.get_string(&txn), expected);
+        let hash = fnv1a64(&txn.encode_state_as_update_v1(&StateVector::default()));
+        eprintln!("deleteSplits(200k): apply {elapsed:?}, v1 state fnv1a64 {hash:016x}");
+        assert_eq!(hash, DELETE_SPLITS_200K_V1_FNV);
+    }
+
+    /// Model of a split that does not use `split_str`: cut the bytes ([OffsetKind::Bytes]) or the
+    /// UTF-16 code units ([OffsetKind::Utf16]); a lone surrogate half becomes U+FFFD, as in Yjs.
+    fn model_split(s: &str, offset: usize, kind: OffsetKind) -> (String, String) {
+        match kind {
+            OffsetKind::Bytes => {
+                let (l, r) = s.split_at(offset);
+                (l.to_string(), r.to_string())
+            }
+            OffsetKind::Utf16 => {
+                let units: Vec<u16> = s.encode_utf16().collect();
+                (
+                    String::from_utf16_lossy(&units[..offset]),
+                    String::from_utf16_lossy(&units[offset..]),
+                )
+            }
+        }
+    }
+
+    fn encode_v1_str(s: &str) -> Vec<u8> {
+        let mut encoder = EncoderV1::new();
+        encoder.write_string(s);
+        encoder.to_vec()
+    }
+
+    fn random_text(rng: &mut fastrand::Rng, max_chars: usize) -> String {
+        // ASCII, 2-, 3- and 4-byte chars; the 4-byte ones are UTF-16 surrogate pairs
+        const CHARS: [char; 10] = ['a', 'b', 'z', ' ', 'é', 'ж', '€', '女', '😀', '𝄞'];
+        let n = rng.usize(0..=max_chars);
+        (0..n).map(|_| CHARS[rng.usize(..CHARS.len())]).collect()
+    }
+
+    /// Checks one segment against its model: the live string, the lengths, the offset maps, and
+    /// the v1 encoding of the whole content and of a random UTF-16 slice of it.
+    fn check_segment(rng: &mut fastrand::Rng, content: &ItemContent, model: &str) {
+        let s = match content {
+            ItemContent::String(s) => s,
+            other => panic!("not a string: {:?}", other),
+        };
+        assert_eq!(s.as_str(), model);
+        assert_eq!(s.deref(), model);
+        assert_eq!(s.to_string(), model);
+        assert!(
+            s.start <= s.len_utf8(),
+            "dead prefix larger than live bytes"
+        );
+        assert_eq!(s.len_utf8(), model.len());
+        assert_eq!(s.len_utf16(), model.encode_utf16().count());
+        assert_eq!(content.len_utf16() as usize, s.len_utf16());
+        assert_eq!(encode_v1_str(model), {
+            let mut encoder = EncoderV1::new();
+            content.encode(&mut encoder);
+            encoder.to_vec()
+        });
+        // byte <-> UTF-16 offset maps at a random char boundary
+        let boundaries: Vec<usize> = model
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain(std::iter::once(model.len()))
+            .collect();
+        let b = boundaries[rng.usize(..boundaries.len())];
+        let u = model[..b].encode_utf16().count() as u32;
+        assert_eq!(s.block_offset(b as u32, OffsetKind::Bytes), u);
+        assert_eq!(s.from_block_offset(u, OffsetKind::Bytes), b as u32);
+        // encode_slice of [start, end] (UTF-16, inclusive)
+        let units: Vec<u16> = model.encode_utf16().collect();
+        if !units.is_empty() {
+            let start = rng.usize(..units.len());
+            let end = rng.usize(start..units.len());
+            let mut encoder = EncoderV1::new();
+            content.encode_slice(&mut encoder, start as u32, end as u32);
+            let expected = String::from_utf16_lossy(&units[start..=end]);
+            assert_eq!(encoder.to_vec(), encode_v1_str(&expected));
+        }
+    }
+
+    /// Random splits, squashes (push_str) and encodings of string contents against a plain
+    /// `String` model, so that `start > 0` buffers are split, appended to, compared and converted.
+    #[test]
+    fn splittable_string_random_split_squash_encode() {
+        for (seed, kind) in [
+            (0x5eed_0001u64, OffsetKind::Bytes),
+            (0x5eed_0002, OffsetKind::Utf16),
+        ] {
+            let mut rng = fastrand::Rng::with_seed(seed);
+            let first = random_text(&mut rng, 600);
+            let mut segs: Vec<ItemContent> = vec![ItemContent::String(first.as_str().into())];
+            let mut model: Vec<String> = vec![first];
+            let mut dead_prefix_seen = 0;
+            for op in 0..3_000 {
+                let i = rng.usize(..segs.len());
+                match rng.u32(0..10) {
+                    0..=4 => {
+                        // split segment i at a random offset in `kind` units
+                        let m = &model[i];
+                        let offset = match kind {
+                            OffsetKind::Bytes => {
+                                let mut b: Vec<usize> = m.char_indices().map(|(i, _)| i).collect();
+                                b.push(m.len());
+                                b[rng.usize(..b.len())]
+                            }
+                            OffsetKind::Utf16 => rng.usize(0..=m.encode_utf16().count()),
+                        };
+                        let (l, r) = model_split(m, offset, kind);
+                        let right = segs[i].splice(offset, kind).unwrap();
+                        model[i] = l;
+                        segs.insert(i + 1, right);
+                        model.insert(i + 1, r);
+                        check_segment(&mut rng, &segs[i], &model[i]);
+                        check_segment(&mut rng, &segs[i + 1], &model[i + 1]);
+                    }
+                    5..=6 if i + 1 < segs.len() => {
+                        // squash segment i+1 into segment i
+                        let other = segs.remove(i + 1);
+                        let m = model.remove(i + 1);
+                        assert!(segs[i].try_squash(&other));
+                        model[i].push_str(&m);
+                        check_segment(&mut rng, &segs[i], &model[i]);
+                    }
+                    7 if model[i].len() < 4_000 => {
+                        // append fresh text
+                        let t = random_text(&mut rng, 40);
+                        assert!(segs[i].try_squash(&ItemContent::String(t.as_str().into())));
+                        model[i].push_str(&t);
+                        check_segment(&mut rng, &segs[i], &model[i]);
+                    }
+                    _ => {
+                        // equality, ordering, Debug and conversions of a (possibly offset) string
+                        let ItemContent::String(s) = &segs[i] else {
+                            unreachable!()
+                        };
+                        let j = rng.usize(..segs.len());
+                        let ItemContent::String(o) = &segs[j] else {
+                            unreachable!()
+                        };
+                        let fresh = SplittableString::from(model[i].as_str());
+                        assert_eq!(s, &fresh);
+                        assert_eq!(s.clone(), fresh);
+                        assert_eq!(s.cmp(o), model[i].cmp(&model[j]));
+                        assert_eq!(s.partial_cmp(o), model[i].partial_cmp(&model[j]));
+                        assert_eq!(format!("{s:?}"), format!("{fresh:?}"));
+                        assert_eq!(
+                            format!("{s:?}"),
+                            format!("SplittableString {{ content: {:?} }}", model[i])
+                        );
+                        let small: SmallString<[u8; 8]> = s.clone().into();
+                        assert_eq!(small.as_str(), model[i]);
+                        let boxed: Box<str> = s.clone().into();
+                        assert_eq!(&*boxed, model[i]);
+                        let back = SplittableString::from(small);
+                        assert_eq!(back.start, 0);
+                        assert_eq!(back.as_str(), model[i]);
+                    }
+                }
+                for s in &segs {
+                    if let ItemContent::String(s) = s {
+                        if s.start > 0 {
+                            dead_prefix_seen += 1;
+                        }
+                    }
+                }
+                if op % 250 == 0 {
+                    for (c, m) in segs.iter().zip(&model) {
+                        check_segment(&mut rng, c, m);
+                    }
+                }
+            }
+            for (c, m) in segs.iter().zip(&model) {
+                check_segment(&mut rng, c, m);
+            }
+            assert_eq!(
+                model.concat().len(),
+                segs.iter().map(|c| c.len_utf8() as usize).sum::<usize>()
+            );
+            assert!(dead_prefix_seen > 100, "start > 0 was not exercised");
+        }
+    }
+
+    fn heap_string(len: usize) -> ItemContent {
+        let text: String = (0..len).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+        let content = ItemContent::String(text.as_str().into());
+        let ItemContent::String(s) = &content else {
+            unreachable!()
+        };
+        assert!(s.content.spilled());
+        assert_eq!(s.content.capacity(), len);
+        content
+    }
+
+    fn string_of(content: &ItemContent) -> &SplittableString {
+        match content {
+            ItemContent::String(s) => s,
+            other => panic!("not a string: {:?}", other),
+        }
+    }
+
+    /// Guards against the quadratic split coming back: the larger side must keep the original
+    /// buffer (no copy), only the smaller side is a new allocation, and a backspace loop must
+    /// release capacity. White-box and deterministic: pointers and capacities, no timings.
+    #[test]
+    fn split_keeps_larger_side_buffer_and_releases_capacity() {
+        const MIB: usize = 1 << 20;
+
+        // small offset: the right side keeps the buffer, the left side is a new small allocation
+        let mut content = heap_string(MIB);
+        let buf = string_of(&content).content.as_ptr();
+        let right = content.splice(100, OffsetKind::Utf16).unwrap();
+        let (left, right) = (string_of(&content), string_of(&right));
+        assert_eq!(right.content.as_ptr(), buf, "right side was copied");
+        assert_eq!(right.len_utf8(), MIB - 100);
+        assert_eq!(right.start, 100);
+        assert_ne!(left.content.as_ptr(), buf);
+        assert_eq!(left.start, 0);
+        assert_eq!(left.len_utf8(), 100);
+        assert_eq!(left.content.capacity(), 100);
+
+        // offset len - 1: the left side keeps the buffer, the right side is new
+        let mut content = heap_string(MIB);
+        let buf = string_of(&content).content.as_ptr();
+        let right = content.splice(MIB - 1, OffsetKind::Utf16).unwrap();
+        let (left, right) = (string_of(&content), string_of(&right));
+        assert_eq!(left.content.as_ptr(), buf, "left side was copied");
+        assert_eq!(left.start, 0);
+        assert_eq!(left.len_utf8(), MIB - 1);
+        assert_ne!(right.content.as_ptr(), buf);
+        assert_eq!(right.len_utf8(), 1);
+        assert!(!right.content.spilled());
+
+        // backspace loop from the end of a 64 KiB string: 1,000 splits, then on down to empty;
+        // the capacity must stay within 2x the live bytes after every split
+        const LEN: usize = 64 << 10;
+        let mut content = heap_string(LEN);
+        let mut compactions = 0;
+        for i in 1..LEN {
+            let before = string_of(&content).content.as_ptr();
+            let dropped = content.splice(LEN - i, OffsetKind::Utf16).unwrap();
+            assert_eq!(string_of(&dropped).len_utf8(), 1);
+            let s = string_of(&content);
+            assert_eq!(s.len_utf8(), LEN - i);
+            assert!(
+                s.content.capacity() <= 2 * s.len_utf8().max(8),
+                "capacity {} for {} live bytes after {i} splits",
+                s.content.capacity(),
+                s.len_utf8()
+            );
+            if s.content.as_ptr() != before {
+                compactions += 1;
+            }
+            if i == 1_000 {
+                assert_eq!(s.content.as_ptr(), before);
+            }
+        }
+        // each compaction at least halves the capacity: log2(64 Ki / 8) + the move inline
+        assert!(compactions <= 14, "{} compactions", compactions);
+        assert_eq!(string_of(&content).as_str(), "a");
+    }
+
+    /// A clone holds only the live bytes, at exact size, with `start` 0.
+    #[test]
+    fn clone_drops_dead_prefix() {
+        let mut content = heap_string(1_000);
+        let right = content.splice(10, OffsetKind::Utf16).unwrap();
+        let s = string_of(&right);
+        assert_eq!(s.start, 10);
+        let c = s.clone();
+        assert_eq!(c.start, 0);
+        assert_eq!(c.as_str(), s.as_str());
+        assert_eq!(c.content.capacity(), 990);
+        assert_ne!(c.content.as_ptr(), s.content.as_ptr());
+    }
+
+    /// The layout cost of the `start` offset. Without it (aarch64-apple-darwin): SplittableString
+    /// 24, ItemContent 32, Item 160 bytes; with it: 32, 40, 168. A `u32` start
+    /// would not help: `SmallString` is 24 bytes with 8-byte alignment, so 24 + 4 pads to 32.
+    #[test]
+    fn layout_sizes() {
+        use crate::block::Item;
+        let sizes = (
+            std::mem::size_of::<SplittableString>(),
+            std::mem::size_of::<ItemContent>(),
+            std::mem::size_of::<Item>(),
+        );
+        eprintln!(
+            "sizes: SplittableString {} ItemContent {} Item {}",
+            sizes.0, sizes.1, sizes.2
+        );
+        assert!(sizes.0 <= 32, "SplittableString grew: {:?}", sizes);
+        assert!(sizes.1 <= 40, "ItemContent grew: {:?}", sizes);
+        assert!(sizes.2 <= 168, "Item grew: {:?}", sizes);
     }
 }
