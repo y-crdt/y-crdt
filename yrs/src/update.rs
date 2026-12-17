@@ -1,4 +1,3 @@
-use crate::Doc;
 use crate::block::{
     BLOCK_GC_REF_NUMBER, BLOCK_SKIP_REF_NUMBER, Block, BlockRange, ClientID, HAS_ORIGIN,
     HAS_PARENT_SUB, HAS_RIGHT_ORIGIN, Item, ItemContent,
@@ -8,13 +7,13 @@ use crate::lib0::{Decode, Decoder, Encode, Encoder, Error, MalformedKind};
 use crate::node::{NodePtr, TypePtr, TypeRef};
 use crate::transaction::TransactionState;
 use crate::utils::client_hasher::ClientHasher;
+use crate::{Doc, Str};
 use crate::{ID, StateVector};
 use smallvec::SmallVec;
 use std::cmp::Ordering;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::hash::BuildHasherDefault;
-use std::sync::Arc;
 
 #[derive(Debug, Default, PartialEq)]
 pub struct BlockSet {
@@ -540,7 +539,7 @@ impl Update {
                 } else {
                     TypePtr::Unknown
                 };
-                let parent_sub: Option<Arc<str>> =
+                let parent_sub: Option<Str> =
                     if cant_copy_parent_info && (info & HAS_PARENT_SUB != 0) {
                         Some(decoder.read_string()?.into())
                     } else {

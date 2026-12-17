@@ -1,11 +1,10 @@
 use crate::node::Attrs;
 #[cfg(feature = "weak")]
 use crate::weak::LinkSource;
-use crate::{AttributeValue, ContentAttributes, In, OffsetKind, Out};
+use crate::{AttributeValue, ContentAttributes, In, OffsetKind, Out, Str};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt::{Debug, Formatter};
-use std::sync::Arc;
 
 /// Delta containing changes of a specific [Node](crate::NodeRef) with possible recursion over nested nodes.
 ///
@@ -17,13 +16,13 @@ use std::sync::Arc;
 pub struct Delta<T = Out> {
     /// Optional node name (e.g. XML tag). `None` for text/array/map types.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<Arc<str>>,
+    pub name: Option<Str>,
     /// Sequential operations on the node's ordered children, like text, array or XML child nodes.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<Op<T>>,
     /// Operations on the node's attributes.
     #[serde(skip_serializing_if = "HashMap::is_empty")]
-    pub attrs: HashMap<Arc<str>, AttrOp<T>>,
+    pub attrs: HashMap<Str, AttrOp<T>>,
 
     #[cfg(feature = "weak")]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -159,7 +158,7 @@ impl<T> AttrOp<T> {
 }
 
 impl<T> Delta<T> {
-    pub fn with_name(name: impl Into<Arc<str>>) -> Self {
+    pub fn with_name(name: impl Into<Str>) -> Self {
         Delta {
             name: Some(name.into()),
             children: Vec::new(),
@@ -393,19 +392,19 @@ impl<T> Delta<T> {
 
     /// Removes an attribute by key.
     #[inline]
-    pub fn remove_attr(mut self, key: impl Into<Arc<str>>) -> Self {
+    pub fn remove_attr(mut self, key: impl Into<Str>) -> Self {
         self.remove_attr_attributed_with(key, None);
         self
     }
 
-    pub fn remove_attr_with(&mut self, key: impl Into<Arc<str>>) {
+    pub fn remove_attr_with(&mut self, key: impl Into<Str>) {
         self.remove_attr_attributed_with(key, None);
     }
 
     #[inline]
     pub fn remove_attr_attributed(
         mut self,
-        key: impl Into<Arc<str>>,
+        key: impl Into<Str>,
         attribution: Option<Attribution>,
     ) -> Self {
         self.remove_attr_attributed_with(key, attribution);
@@ -414,7 +413,7 @@ impl<T> Delta<T> {
 
     pub fn remove_attr_attributed_with(
         &mut self,
-        key: impl Into<Arc<str>>,
+        key: impl Into<Str>,
         attribution: Option<Attribution>,
     ) {
         let op = AttrOp::Remove {
@@ -426,19 +425,19 @@ impl<T> Delta<T> {
 
     /// Applies a nested delta to an attribute whose value is a node.
     #[inline]
-    pub fn modify_attr(mut self, key: impl Into<Arc<str>>, delta: Self) -> Self {
+    pub fn modify_attr(mut self, key: impl Into<Str>, delta: Self) -> Self {
         self.modify_attr_attributed_with(key, delta, None);
         self
     }
 
-    pub fn modify_attr_with(&mut self, key: impl Into<Arc<str>>, delta: Self) {
+    pub fn modify_attr_with(&mut self, key: impl Into<Str>, delta: Self) {
         self.modify_attr_attributed_with(key, delta, None);
     }
 
     #[inline]
     pub fn modify_attr_attributed(
         mut self,
-        key: impl Into<Arc<str>>,
+        key: impl Into<Str>,
         delta: Self,
         attribution: Option<Attribution>,
     ) -> Self {
@@ -448,7 +447,7 @@ impl<T> Delta<T> {
 
     pub fn modify_attr_attributed_with(
         &mut self,
-        key: impl Into<Arc<str>>,
+        key: impl Into<Str>,
         delta: Self,
         attribution: Option<Attribution>,
     ) {
@@ -574,19 +573,19 @@ impl<T> Delta<T> {
     }
 
     /// Sets an attribute to the given value.
-    pub fn insert_attr(mut self, key: impl Into<Arc<str>>, value: impl Into<T>) -> Self {
+    pub fn insert_attr(mut self, key: impl Into<Str>, value: impl Into<T>) -> Self {
         self.insert_attr_attributed_with(key, value, None);
         self
     }
 
-    pub fn insert_attr_with(&mut self, key: impl Into<Arc<str>>, value: impl Into<T>) {
+    pub fn insert_attr_with(&mut self, key: impl Into<Str>, value: impl Into<T>) {
         self.insert_attr_attributed_with(key, value, None);
     }
 
     /// Sets an attribute to the given value, attaching attribution to the operation.
     pub fn insert_attr_attributed(
         mut self,
-        key: impl Into<Arc<str>>,
+        key: impl Into<Str>,
         value: impl Into<T>,
         attribution: Option<Attribution>,
     ) -> Self {
@@ -596,7 +595,7 @@ impl<T> Delta<T> {
 
     pub fn insert_attr_attributed_with(
         &mut self,
-        key: impl Into<Arc<str>>,
+        key: impl Into<Str>,
         value: impl Into<T>,
         attribution: Option<Attribution>,
     ) {
@@ -820,7 +819,7 @@ impl<T> AttrOp<T> {
     }
 }
 
-pub type Attribute = Arc<str>;
+pub type Attribute = Str;
 
 /// Provenance metadata on a content/attr op: *who/what* inserted, deleted, or formatted it.
 ///
@@ -854,7 +853,7 @@ pub struct Attribution {
     pub delete_at: u64,
     /// Attributors of formatting changes per format key. A `None` value is a per-key clear.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub format: Option<HashMap<Arc<str>, Option<Vec<Attribute>>>>,
+    pub format: Option<HashMap<Str, Option<Vec<Attribute>>>>,
     /// Timestamp of the formatting change; `0` means not set.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub format_at: u64,

@@ -9,7 +9,7 @@ use wasm_bindgen::{JsCast, JsValue};
 use yrs::node::Attrs;
 use yrs::{
     Any, AttrOp, ClientID, Delta, ID, In, IndexScope, NodeID, Number, OffsetKind, Op, Options, Out,
-    StateVector, StickyIndex,
+    StateVector, StickyIndex, Str,
 };
 
 pub type Result<T> = std::result::Result<T, JsValue>;
@@ -83,7 +83,7 @@ pub fn any_from_js(js: &JsValue) -> Result<Any> {
     } else if js.is_object() {
         let mut map = HashMap::new();
         for (key, value) in entries(js) {
-            map.insert(key, any_from_js(&value)?);
+            map.insert(Str::from(key), any_from_js(&value)?);
         }
         Any::Map(map.into())
     } else {
@@ -360,9 +360,7 @@ pub fn delta_from_js<'a>(
                     AttrOp::update(in_from_js(&get(&op, "value"), parent, slots)?, None)
                 }
                 Some("delete") => AttrOp::remove(None),
-                Some("modify") => {
-                    AttrOp::modify(delta_from_js(&get(&op, "value"), parent, slots)?)
-                }
+                Some("modify") => AttrOp::modify(delta_from_js(&get(&op, "value"), parent, slots)?),
                 _ => return Err(err("invalid delta: unknown attribute operation")),
             };
             delta.attrs.insert(key.into(), attr);

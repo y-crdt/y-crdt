@@ -9,14 +9,13 @@ use crate::slice::ItemSlice;
 use crate::transaction::TransactionState;
 use crate::transaction::{Origin, TransactionMut};
 use crate::update::PendingUpdate;
-use crate::{Any, ContentIds, Delta, Number, Out};
+use crate::{Any, ContentIds, Delta, Number, Out, Str};
 use crate::{ID, IdSet, NodeID, Snapshot, StateVector, Transaction, Uuid, uuid_v4, uuid_v4_from};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::borrow::Borrow;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Formatter;
-use std::sync::Arc;
 
 /// A Yrs document type. Documents are the most important units of collaborative resources management.
 /// All shared collections live within a scope of their corresponding documents. All updates are
@@ -31,7 +30,7 @@ pub struct Doc {
     /// Root types (a.k.a. top-level types). These types are defined by users at the document level,
     /// they have their own unique names and represent core shared types that expose operations
     /// which can be called concurrently by remote peers in a conflict-free manner.
-    pub(crate) types: HashMap<Arc<str>, Box<Node>>,
+    pub(crate) types: HashMap<Str, Box<Node>>,
 
     /// A block store of a current document. It represent all blocks (inserted or tombstoned
     /// operations) integrated - and therefore visible - into a current document.
@@ -155,7 +154,7 @@ impl Doc {
     /// Returns a unique collection identifier, if defined.
     ///
     /// Default: `None`.
-    pub fn collection_id(&self) -> Option<&Arc<str>> {
+    pub fn collection_id(&self) -> Option<&Str> {
         self.options.collection_id.as_ref()
     }
 
@@ -304,7 +303,7 @@ impl Doc {
 
     /// Returns a branch reference to a complex type identified by its pointer. Returns `None` if
     /// no such type could be found or was ever defined.
-    pub(crate) fn get_or_create_type<K: Into<Arc<str>>>(
+    pub(crate) fn get_or_create_type<K: Into<Str>>(
         &mut self,
         key: K,
         type_ref: TypeRef,
@@ -721,7 +720,7 @@ pub struct Options {
     /// a concept of collection.
     ///
     /// Default value: `None`.
-    pub collection_id: Option<Arc<str>>,
+    pub collection_id: Option<Str>,
     /// How to we count offsets and lengths used in text operations.
     ///
     /// Default value: [OffsetKind::Bytes].
@@ -777,18 +776,18 @@ impl Options {
     }
 
     fn as_any(&self) -> Any {
-        let mut m = HashMap::new();
-        m.insert("gc".to_owned(), (!self.skip_gc).into());
+        let mut m: HashMap<Str, Any> = HashMap::new();
+        m.insert("gc".into(), (!self.skip_gc).into());
         if let Some(collection_id) = self.collection_id.as_ref() {
-            m.insert("collectionId".to_owned(), collection_id.clone().into());
+            m.insert("collectionId".into(), collection_id.clone().into());
         }
         let encoding = match self.offset_kind {
             OffsetKind::Bytes => 1,
             OffsetKind::Utf16 => 0, // 0 for compatibility with Yjs, which doesn't have this option
         };
-        m.insert("lib0".to_owned(), Any::from(encoding));
-        m.insert("autoLoad".to_owned(), self.auto_load.into());
-        m.insert("shouldLoad".to_owned(), self.should_load.into());
+        m.insert("lib0".into(), Any::from(encoding));
+        m.insert("autoLoad".into(), self.auto_load.into());
+        m.insert("shouldLoad".into(), self.should_load.into());
         Any::from(m)
     }
 }
@@ -819,7 +818,7 @@ impl Decode for Options {
 
         if let Any::Map(opts) = decoder.read_any()? {
             for (k, v) in opts.iter() {
-                match (k.as_str(), v) {
+                match (&**k, v) {
                     ("gc", Any::Bool(gc)) => options.skip_gc = !*gc,
                     ("autoLoad", Any::Bool(auto_load)) => options.auto_load = *auto_load,
                     ("collectionId", Any::String(cid)) => options.collection_id = Some(cid.clone()),

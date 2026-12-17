@@ -8,9 +8,8 @@ use crate::node::{Attrs, Node, NodePtr, TypePtr};
 use crate::node_ref::FormatAttribution;
 use crate::transaction::TransactionState;
 use crate::utils::OptionExt;
-use crate::{Any, Doc, IdSet, In, OffsetKind, Out};
+use crate::{Any, Doc, IdSet, In, OffsetKind, Out, Str};
 use std::collections::HashMap;
-use std::sync::Arc;
 
 /// A position within the sequence component of a [Node], used to iterate over node's children and
 /// keep track of active formatting attributes at its current position.
@@ -642,7 +641,7 @@ impl<'f, F: DeltaFormatter> Cursor<'f, F> {
     ) -> u32 {
         let curr = self.right;
         let mut end = start;
-        let mut end_formats: HashMap<Arc<str>, ItemPtr> = HashMap::new();
+        let mut end_formats: HashMap<Str, ItemPtr> = HashMap::new();
         while let Some(item) = end
             && (!item.is_countable() || item.is_deleted())
         {
@@ -828,7 +827,7 @@ impl Iterator for Cursor<'static, DefaultFormatter> {
     }
 }
 
-fn update_attrs(attrs: &mut Attrs, key: &Arc<str>, value: &Any) {
+fn update_attrs(attrs: &mut Attrs, key: &Str, value: &Any) {
     if let Any::Null = value {
         attrs.remove(key);
     } else {

@@ -4,7 +4,6 @@ use crate::delta::{AttrOp, Attribution, Op};
 use crate::formatter::{
     AttributedFragment, DefaultFormatter, DeltaFormatter, Last, RenderMode, formatted_len,
 };
-use crate::lib0;
 use crate::node::{Attrs, Node, NodePtr, Path, PathSegment, TypeRef};
 use crate::slice::BlockSlice;
 use crate::transaction::DocHandle;
@@ -12,6 +11,7 @@ use crate::{
     Any, Assoc, ContentIds, Delta, Doc, IdSet, In, NodeID, OffsetKind, Out, StickyIndex,
     Transaction, TransactionState,
 };
+use crate::{Str, lib0};
 use serde::de::value::{MapDeserializer, SeqDeserializer};
 use serde::de::{
     DeserializeOwned, DeserializeSeed, Deserializer, IntoDeserializer, MapAccess, Visitor,
@@ -19,7 +19,6 @@ use serde::de::{
 use std::collections::{Bound, HashMap, HashSet};
 use std::fmt::{Display, Formatter};
 use std::ops::{Deref, DerefMut, Range, RangeBounds};
-use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub struct NodeRef<T> {
@@ -168,7 +167,7 @@ where
     }
 
     /// The element name. `None` for text/array/map types and root nodes, `Some` for XML elements.
-    pub fn name(&self) -> Option<&Arc<str>> {
+    pub fn name(&self) -> Option<&Str> {
         if self.ptr.item.is_none() {
             return None; // root nodes keep their key under `name`
         }
@@ -472,7 +471,7 @@ where
     }
 
     /// Inserts or updates an attribute value.
-    pub fn insert_attr<'a>(&mut self, name: impl Into<Arc<str>>, value: impl Into<In<'a>>) -> Out {
+    pub fn insert_attr<'a>(&mut self, name: impl Into<Str>, value: impl Into<In<'a>>) -> Out {
         let (doc, state) = self.txn.split_mut();
         let item = state
             .create_map_item(doc, self.ptr, name.into(), value.into())
@@ -610,7 +609,7 @@ fn apply_ops<F: DeltaFormatter>(
                     cursor.format(doc, state, 1, &Attrs::new());
                     let inv_format = format.map(|f| {
                         let current = cursor.attrs();
-                        let prev = |k: &Arc<str>| current.and_then(|a| a.get(k)).cloned();
+                        let prev = |k: &Str| current.and_then(|a| a.get(k)).cloned();
                         let inv = f.keys().map(|k| (k.clone(), prev(k).unwrap_or(Any::Null)));
                         inv.collect::<Attrs>()
                     });
@@ -642,7 +641,7 @@ fn apply_attr_ops<F: DeltaFormatter>(
     doc: &mut Doc,
     state: &mut TransactionState,
     node: NodePtr,
-    attrs: HashMap<Arc<str>, AttrOp<In>>,
+    attrs: HashMap<Str, AttrOp<In>>,
     fmt: &F,
     fix: &mut Delta<In>,
 ) {
@@ -970,7 +969,7 @@ impl DeltaOptions {
 
 /// Nodes that should be formatter as modified children, mapped onto the keys changed within them.
 /// A `None` key marks a change made to node's children.
-pub type Modified = HashMap<NodePtr, HashSet<Option<Arc<str>>>>;
+pub type Modified = HashMap<NodePtr, HashSet<Option<Str>>>;
 
 /// Renders changes of a transaction `state` made to a `node` (event delta).
 pub(crate) fn get_delta<F: DeltaFormatter>(
@@ -1233,7 +1232,7 @@ impl FormatAttribution {
     /// Tracks a format marker of a `key` before it updates the `current` formats.
     pub fn before(
         &mut self,
-        key: &Arc<str>,
+        key: &Str,
         value: &Any,
         attribution: Option<&Attribution>,
         deleted: bool,
@@ -1253,7 +1252,7 @@ impl FormatAttribution {
     /// an attributed marker ending an attributed range ends it with a per-key clear.
     pub fn after(
         &mut self,
-        key: &Arc<str>,
+        key: &Str,
         attribution: Option<&Attribution>,
         deleted: bool,
         current: &Attrs,
@@ -1329,7 +1328,7 @@ impl WalkState {
     }
 
     /// Recomputes the retain diff of a format `key`: previous → current.
-    fn update_changed(&mut self, key: &Arc<str>) {
+    fn update_changed(&mut self, key: &Str) {
         let current = self.current.get(key).unwrap_or(&Any::Null);
         if current == self.prev.get(key).unwrap_or(&Any::Null) {
             self.changed.remove(key);
@@ -1436,12 +1435,7 @@ impl<'a, F: DeltaFormatter> DeltaWalk<'a, F> {
         }
     }
 
-    fn invert_attrs(
-        &self,
-        node: NodePtr,
-        attrs: &HashMap<Arc<str>, AttrOp<In>>,
-        fix: &mut Delta<In>,
-    ) {
+    fn invert_attrs(&self, node: NodePtr, attrs: &HashMap<Str, AttrOp<In>>, fix: &mut Delta<In>) {
         for (key, op) in attrs {
             let rendered = node.map.get(key).and_then(|item| self.rendered_attr(item));
             let Some((content, attribution)) = rendered else {
@@ -1546,7 +1540,7 @@ impl<'a, F: DeltaFormatter> DeltaWalk<'a, F> {
         delta
     }
 
-    fn attrs(&self, d: &mut Delta, node: NodePtr, keys: Option<&HashSet<Option<Arc<str>>>>) {
+    fn attrs(&self, d: &mut Delta, node: NodePtr, keys: Option<&HashSet<Option<Str>>>) {
         match keys {
             None => {
                 for (key, item) in node.map.iter() {
@@ -1585,7 +1579,7 @@ impl<'a, F: DeltaFormatter> DeltaWalk<'a, F> {
         Some((p.deleted, attribution, content))
     }
 
-    fn attr(&self, d: &mut Delta, key: &Arc<str>, item: ItemPtr) {
+    fn attr(&self, d: &mut Delta, key: &Str, item: ItemPtr) {
         let Some((deleted, attribution, content)) = self.attr_fragment(&item) else {
             return; // the formatter surfaces nothing for this attribute
         };
@@ -1982,7 +1976,7 @@ impl<'a, F: DeltaFormatter> DeltaWalk<'a, F> {
         &self,
         st: &mut WalkState,
         p: &AttributedFragment<F::Attr>,
-        key: &Arc<str>,
+        key: &Str,
         value: &Any,
         render: bool,
         retain: bool,
@@ -2065,7 +2059,7 @@ fn inverse_format(stored: Option<&Attrs>, update: &Attrs) -> Option<Attrs> {
 }
 
 /// Sets a format `value` under a given `key`, where a `null` value removes the format.
-fn update_format(formats: &mut Attrs, key: &Arc<str>, value: &Any) {
+fn update_format(formats: &mut Attrs, key: &Str, value: &Any) {
     if let Any::Null = value {
         formats.remove(key);
     } else {

@@ -4,8 +4,8 @@ use yrs::lib0::Decode;
 use yrs::node::Path;
 use yrs::test_utils::{RngExt, exchange_updates, on_commit, run_scenario};
 use yrs::{
-    Any, Attribute, ClientID, Delta, Doc, DocHandle, In, NodeRef, Out, StateVector, Transaction,
-    TransactionMut, Update, any,
+    Any, Attribute, ClientID, Delta, Doc, DocHandle, In, NodeRef, Out, StateVector, Str,
+    Transaction, TransactionMut, Update, any,
 };
 
 #[test]
@@ -21,10 +21,10 @@ fn map_basic() {
     m1.insert_attr("string", "hello Y");
     m1.insert_attr("object", {
         let mut v = HashMap::new();
-        v.insert("key2".to_owned(), "value");
+        v.insert(Str::from("key2"), "value");
 
         let mut map = HashMap::new();
-        map.insert("key".to_owned(), v);
+        map.insert(Str::from("key"), v);
         map // { key: { key2: 'value' } }
     });
     m1.insert_attr("boolean1", true);

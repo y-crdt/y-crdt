@@ -153,6 +153,6 @@ impl_try_from!(u32);
 impl_try_from!(i64);
 impl_try_from!(isize);
 impl_try_from!(String);
-impl_try_from!(Arc<str>);
+impl_try_from!(crate::Str);
 impl_try_from!(Vec<u8>);
 impl_try_from!(Arc<[u8]>);

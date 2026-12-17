@@ -1,4 +1,4 @@
-use crate::{Any, Delta, Doc, ID};
+use crate::{Any, Delta, Doc, ID, Str};
 use serde::{Serialize, Serializer};
 
 /// A wrapper around [Out] type that enables it to be used as a type to be inserted into
@@ -58,7 +58,7 @@ impl_from_any!(u32);
 impl_from_any!(f32);
 impl_from_any!(f64);
 impl_from_any!(String);
-impl_from_any!(std::sync::Arc<str>);
+impl_from_any!(crate::Str);
 impl_from_any!(Vec<u8>);
 impl_from_any!(&[u8]);
 impl_from_any!(&str);
@@ -73,12 +73,12 @@ where
     }
 }
 
-impl<T> From<std::collections::HashMap<String, T>> for In<'_>
+impl<T> From<std::collections::HashMap<Str, T>> for In<'_>
 where
     T: Into<Any>,
 {
     #[inline]
-    fn from(value: std::collections::HashMap<String, T>) -> Self {
+    fn from(value: std::collections::HashMap<Str, T>) -> Self {
         In::Any(Any::from(value))
     }
 }

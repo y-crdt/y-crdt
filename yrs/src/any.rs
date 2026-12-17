@@ -1,3 +1,4 @@
+use crate::Str;
 use crate::lib0::{Error, Read, Write};
 use serde::de::Visitor;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -18,10 +19,10 @@ pub enum Any {
     Undefined,
     Bool(bool),
     Number(Number),
-    String(Arc<str>),
+    String(Str),
     Buffer(Arc<[u8]>),
     Array(Arc<[Any]>),
-    Map(Arc<HashMap<String, Any>>),
+    Map(Arc<HashMap<Str, Any>>),
 }
 
 impl Any {
@@ -67,7 +68,7 @@ impl Any {
                 map.try_reserve(len)?;
                 for _ in 0..len {
                     let key = decoder.read_string()?;
-                    map.insert(key.to_owned(), Any::decode(decoder)?);
+                    map.insert(key.into(), Any::decode(decoder)?);
                 }
                 Any::Map(Arc::new(map))
             }
@@ -228,6 +229,41 @@ impl Any {
         match self {
             Any::Array(values) => Some(AnyIntoIter::from(values.clone())),
             Any::Map(entries) => Some(AnyIntoIter::from(entries.clone())),
+            _ => None,
+        }
+    }
+
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Any::Number(number) => number.as_i64(),
+            _ => None,
+        }
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Any::Number(number) => number.as_f64(),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&Str> {
+        match self {
+            Any::String(string) => Some(string),
+            _ => None,
+        }
+    }
+
+    pub fn as_slice(&self) -> Option<&[Any]> {
+        match self {
+            Any::Array(array) => Some(array.as_ref()),
+            _ => None,
+        }
+    }
+
+    pub fn as_map(&self) -> Option<&HashMap<Str, Any>> {
+        match self {
+            Any::Map(entries) => Some(&**entries),
             _ => None,
         }
     }
@@ -436,7 +472,7 @@ impl std::fmt::Display for Number {
 
 pub enum AnyIter<'a> {
     Array(std::slice::Iter<'a, Any>),
-    Map(std::collections::hash_map::Iter<'a, String, Any>),
+    Map(std::collections::hash_map::Iter<'a, Str, Any>),
 }
 
 impl<'a> Iterator for AnyIter<'a> {
@@ -485,7 +521,7 @@ pub enum AnyIntoIter {
     Array(AnyArrayIter),
     //TODO: we need to clone the map, because we need to consume its iterator
     // try to figure out something better
-    Map(std::collections::hash_map::IntoIter<String, Any>),
+    Map(std::collections::hash_map::IntoIter<Str, Any>),
 }
 
 impl From<Arc<[Any]>> for AnyIntoIter {
@@ -494,14 +530,14 @@ impl From<Arc<[Any]>> for AnyIntoIter {
     }
 }
 
-impl From<Arc<HashMap<String, Any>>> for AnyIntoIter {
-    fn from(value: Arc<HashMap<String, Any>>) -> Self {
+impl From<Arc<HashMap<Str, Any>>> for AnyIntoIter {
+    fn from(value: Arc<HashMap<Str, Any>>) -> Self {
         Self::Map((&*value).clone().into_iter())
     }
 }
 
 impl Iterator for AnyIntoIter {
-    type Item = (Option<String>, Any);
+    type Item = (Option<Str>, Any);
 
     fn next(&mut self) -> Option<Self::Item> {
         match self {
@@ -675,14 +711,14 @@ impl From<&str> for Any {
     }
 }
 
-impl From<Arc<str>> for Any {
+impl From<Str> for Any {
     #[inline]
-    fn from(value: Arc<str>) -> Self {
+    fn from(value: Str) -> Self {
         Any::String(value.clone())
     }
 }
 
-impl TryFrom<Any> for Arc<str> {
+impl TryFrom<Any> for Str {
     type Error = Any;
 
     fn try_from(v: Any) -> Result<Self, Self::Error> {
@@ -761,6 +797,19 @@ where
     }
 }
 
+impl<T> From<HashMap<Str, T>> for Any
+where
+    T: Into<Any>,
+{
+    fn from(v: HashMap<Str, T>) -> Any {
+        let mut map = HashMap::with_capacity(v.len());
+        for (key, value) in v {
+            map.insert(key, value.into());
+        }
+        Any::Map(Arc::new(map))
+    }
+}
+
 impl<T> From<HashMap<String, T>> for Any
 where
     T: Into<Any>,
@@ -768,7 +817,7 @@ where
     fn from(v: HashMap<String, T>) -> Any {
         let mut map = HashMap::with_capacity(v.len());
         for (key, value) in v {
-            map.insert(key, value.into());
+            map.insert(key.into(), value.into());
         }
         Any::Map(Arc::new(map))
     }

@@ -56,11 +56,11 @@ impl<'a> Report<'a> {
     }
 }
 
-fn str_or_null(s: &Option<std::sync::Arc<str>>) -> JsValue {
+fn str_or_null(s: &Option<yrs::Str>) -> JsValue {
     s.as_deref().map_or(JsValue::NULL, JsValue::from_str)
 }
 
-fn strings<'s>(items: impl Iterator<Item = &'s std::sync::Arc<str>>) -> JsValue {
+fn strings<'s>(items: impl Iterator<Item = &'s yrs::Str>) -> JsValue {
     array(items.map(|s| JsValue::from_str(s)))
 }
 

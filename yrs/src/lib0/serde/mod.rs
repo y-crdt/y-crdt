@@ -11,7 +11,6 @@ mod test {
     use crate::any::{Any, Number};
     use serde::{Deserialize, Serialize};
     use serde_json::json;
-    use std::collections::HashMap;
 
     fn roundtrip(any: &Any) -> Any {
         // encode
@@ -69,17 +68,16 @@ mod test {
 
     #[test]
     fn json_any_map() {
-        let expected = Any::from(HashMap::from([
-            ("a".to_string(), Any::from(-10.2)),
-            ("b".to_string(), Any::String("hello world".into())),
-            ("c".to_string(), Any::Null),
-            ("d".to_string(), Any::Bool(true)),
-            ("e".to_string(), Any::from(vec![Any::String("abc".into())])),
-            (
-                "f".to_string(),
-                Any::from(HashMap::from([("fa".to_string(), Any::from(1.5))])),
-            ),
-        ]));
+        let expected = any!({
+             "a": Any::from(-10.2),
+             "b": Any::String("hello world".into()),
+             "c": Any::Null,
+             "d": Any::Bool(true),
+             "e": Any::from(vec![Any::String("abc".into())]),
+             "f": {
+                 "fa": Any::from(1.5),
+            }
+        });
         let actual = roundtrip(&expected);
         assert_eq!(actual, expected);
     }
@@ -172,45 +170,39 @@ mod test {
 
     #[test]
     fn test_any_to_json_roundtrip() {
-        let any = Any::from(HashMap::from([
-            ("bool".into(), Any::from(true)),
-            ("int".into(), Any::from(1)),
-            ("negativeInt".into(), Any::from(-1)),
-            ("maxInt".into(), Any::from(i64::MAX)),
-            ("minInt".into(), Any::from(i64::MIN)),
-            ("realNumber".into(), Any::from(-123.2387f64)),
-            ("maxNumber".into(), Any::from(f64::MIN)),
-            ("minNumber".into(), Any::from(f64::MAX)),
-            ("null".into(), Any::Null),
-            (
-                "map".into(),
-                Any::from(HashMap::from([
-                    ("bool".into(), Any::from(true)),
-                    ("int".into(), Any::from(1)),
-                    ("negativeInt".into(), Any::from(-1)),
-                    ("maxInt".into(), Any::from(i64::MAX)),
-                    ("minInt".into(), Any::from(i64::MIN)),
-                    ("realNumber".into(), Any::from(-123.2387f64)),
-                    ("maxNumber".into(), Any::from(f64::MIN)),
-                    ("minNumber".into(), Any::from(f64::MAX)),
-                    ("null".into(), Any::Null),
-                ])),
-            ),
-            (
-                "key6".into(),
-                Any::from(vec![
-                    Any::from(true),
-                    Any::from(1),
-                    Any::from(-1),
-                    Any::from(i64::MAX),
-                    Any::from(i64::MIN),
-                    Any::from(-123.2387f64),
-                    Any::from(f64::MIN),
-                    Any::from(f64::MAX),
-                    Any::Null,
-                ]),
-            ),
-        ]));
+        let any = any!({
+            "bool": Any::from(true),
+            "int": Any::from(1),
+            "negativeInt": Any::from(-1),
+            "maxInt": Any::from(i64::MAX),
+            "minInt": Any::from(i64::MIN),
+            "realNumber": Any::from(-123.2387f64),
+            "maxNumber": Any::from(f64::MIN),
+            "minNumber": Any::from(f64::MAX),
+            "null": Any::Null,
+            "map": {
+                "bool": Any::from(true),
+                "int": Any::from(1),
+                "negativeInt": Any::from(-1),
+                "maxInt": Any::from(i64::MAX),
+                "minInt": Any::from(i64::MIN),
+                "realNumber": Any::from(-123.2387f64),
+                "maxNumber": Any::from(f64::MIN),
+                "minNumber": Any::from(f64::MAX),
+                "null": Any::Null,
+            },
+            "key6": [
+                Any::from(true),
+                Any::from(1),
+                Any::from(-1),
+                Any::from(i64::MAX),
+                Any::from(i64::MIN),
+                Any::from(-123.2387f64),
+                Any::from(f64::MIN),
+                Any::from(f64::MAX),
+                Any::Null,
+            ],
+        });
 
         assert_eq!(
             any,

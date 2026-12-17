@@ -487,7 +487,7 @@ impl<'de> Deserializer<'de> for &'de Any {
     {
         match self {
             Any::Map(m) => visitor.visit_map(MapDeserializer::new(
-                m.iter().map(|(key, value)| (key.as_str(), value)),
+                m.iter().map(|(key, value)| (&**key, value)),
             )),
             _ => Err(Error::type_mismatch::<V::Value>()),
         }
@@ -505,7 +505,7 @@ impl<'de> Deserializer<'de> for &'de Any {
         match self {
             Any::String(s) => visitor.visit_enum(s.into_deserializer()),
             Any::Map(m) => visitor.visit_enum(MapAccessDeserializer::new(MapDeserializer::new(
-                m.iter().map(|(key, value)| (key.as_str(), value)),
+                m.iter().map(|(key, value)| (&**key, value)),
             ))),
             _ => Err(Error::type_mismatch::<V::Value>()),
         }
@@ -590,9 +590,11 @@ impl<'de> Deserializer<'de> for Any {
     {
         match self {
             // avoid cloning map entries if this is the only reference to them
-            Any::Map(m) => {
-                visitor.visit_map(MapDeserializer::new(Arc::unwrap_or_clone(m).into_iter()))
-            }
+            Any::Map(m) => visitor.visit_map(MapDeserializer::new(
+                Arc::unwrap_or_clone(m)
+                    .into_iter()
+                    .map(|(k, v)| (Any::String(k), v)),
+            )),
             _ => Err(Error::type_mismatch::<V::Value>()),
         }
     }
@@ -609,7 +611,9 @@ impl<'de> Deserializer<'de> for Any {
         match self {
             Any::String(s) => visitor.visit_enum(s.as_ref().into_deserializer()),
             Any::Map(m) => visitor.visit_enum(MapAccessDeserializer::new(MapDeserializer::new(
-                Arc::unwrap_or_clone(m).into_iter(),
+                Arc::unwrap_or_clone(m)
+                    .into_iter()
+                    .map(|(k, v)| (Any::String(k), v)),
             ))),
             _ => Err(Error::type_mismatch::<V::Value>()),
         }
@@ -619,9 +623,9 @@ impl<'de> Deserializer<'de> for Any {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::any;
     use crate::any::{Any, Number};
     use serde::Deserialize;
-    use std::collections::HashMap;
 
     #[test]
     fn test_deserialize_any_from_bool() {
@@ -674,10 +678,10 @@ mod test {
     fn test_deserialize_any_from_map() {
         assert_eq!(
             serde_json::from_str::<Any>("{\"key1\":true,\"key2\":-12307.2138}").unwrap(),
-            Any::from(HashMap::from([
-                ("key1".into(), Any::from(true)),
-                ("key2".into(), Any::from(-12307.2138f64))
-            ]))
+            any!({
+                "key1": Any::from(true),
+                "key2": Any::from(-12307.2138f64)
+            })
         );
     }
 
@@ -685,18 +689,15 @@ mod test {
     fn test_deserialize_any_from_nested_map() {
         assert_eq!(
             serde_json::from_str::<Any>("{\"key1\":true,\"key2\":1.1,\"key3\":{\"key4\":true,\"key5\":1},\"key6\":[true,1,null]}").unwrap(),
-            Any::from(HashMap::from([
-                    ("key1".into(), Any::from(true)),
-                    ("key2".into(), Any::from(1.1f64)),
-                    ("key3".into(), Any::from(
-                        HashMap::from([
-                            ("key4".into(), Any::from(true)),
-                            ("key5".into(), Any::from(1))
-                        ])
-                    )),
-                    ("key6".into(), Any::from(vec![Any::from(true), Any::from(1), Any::Null]))
-                ])
-            )
+            any!({
+              "key1": Any::from(true),
+              "key2": Any::from(1.1f64),
+              "key3": {
+                "key4": Any::from(true),
+                "key5": Any::from(1)
+              },
+              "key6": [Any::from(true), Any::from(1), Any::Null]
+            })
         );
     }
 
@@ -732,28 +733,24 @@ mod test {
             VariantB,
         }
 
-        let any = Any::from(HashMap::from([
-            ("bool".to_string(), Any::from(true)),
-            ("int".to_string(), Any::from(1)),
-            ("negative_int".to_string(), Any::from(-1)),
-            ("max_int".to_string(), Any::from(i64::MAX)),
-            ("min_int".to_string(), Any::from(i64::MIN)),
-            ("real_number".to_string(), Any::from(-123.2387f64)),
-            ("max_number".to_string(), Any::from(f64::MIN)),
-            ("min_number".to_string(), Any::from(f64::MAX)),
-            ("null".to_string(), Any::Null),
-            ("some".to_string(), Any::from(false)),
-            ("undefined".to_string(), Any::Undefined),
-            (
-                "nested".to_string(),
-                Any::from(HashMap::from([
-                    ("int".to_string(), Any::from(100)),
-                    ("other".to_string(), Any::from(100.0)),
-                ])),
-            ),
-            ("enum_a".to_string(), "VariantA".into()),
-            ("enum_b".to_string(), "VariantB".into()),
-        ]));
+        let any = any!({
+            "bool": Any::from(true),
+            "int": Any::from(1),
+            "negative_int": Any::from(-1),
+            "max_int": Any::from(i64::MAX),
+            "min_int": Any::from(i64::MIN),
+            "real_number": Any::from(-123.2387f64),
+            "max_number": Any::from(f64::MIN),
+            "min_number": Any::from(f64::MAX),
+            "null": Any::Null,
+            "some": Any::from(false),
+            "nested": any!({
+                "int": Any::from(100),
+                "other": Any::from(100.0),
+            }),
+            "enum_a": "VariantA",
+            "enum_b": "VariantB"
+        });
 
         assert_eq!(
             Test {
@@ -781,27 +778,24 @@ mod test {
 
     #[test]
     fn test_deserialize_any_to_any() {
-        let any = Any::from(HashMap::from([
-            ("bool".to_string(), Any::from(true)),
-            ("int".to_string(), Any::from(1)),
-            ("negative_int".to_string(), Any::from(-1)),
-            ("max_int".to_string(), Any::from(i64::MAX)),
-            ("min_int".to_string(), Any::from(i64::MIN)),
-            ("real_number".to_string(), Any::from(-123.2387f64)),
-            ("max_number".to_string(), Any::from(f64::MIN)),
-            ("min_number".to_string(), Any::from(f64::MAX)),
-            ("null".to_string(), Any::Null),
-            ("some".to_string(), Any::from(false)),
-            (
-                "nested".to_string(),
-                Any::from(HashMap::from([
-                    ("int".to_string(), Any::from(1i64 << 54)),
-                    ("other".to_string(), Any::from(100.0)),
-                ])),
-            ),
-            ("enum_a".to_string(), "VariantA".into()),
-            ("enum_b".to_string(), "VariantB".into()),
-        ]));
+        let any = any!({
+            "bool": Any::from(true),
+            "int": Any::from(1),
+            "negative_int": Any::from(-1),
+            "max_int": Any::from(i64::MAX),
+            "min_int": Any::from(i64::MIN),
+            "real_number": Any::from(-123.2387f64),
+            "max_number": Any::from(f64::MIN),
+            "min_number": Any::from(f64::MAX),
+            "null": Any::Null,
+            "some": Any::from(false),
+            "nested": any!({
+                "int": Any::from(100),
+                "other": Any::from(100.0),
+            }),
+            "enum_a": "VariantA",
+            "enum_b": "VariantB"
+        });
 
         assert_eq!(any, from_any(&any.clone()).unwrap())
     }
@@ -814,10 +808,10 @@ mod test {
             bytes: &'a [u8],
         }
 
-        let any = Any::from(HashMap::from([
-            ("str".to_string(), Any::from("String")),
-            ("bytes".to_string(), b"Bytes".to_vec().into()),
-        ]));
+        let any = any!({
+            "str": Any::from("String"),
+            "bytes": b"Bytes".to_vec(),
+        });
 
         assert_eq!(
             Test {
@@ -836,13 +830,10 @@ mod test {
             nested: Vec<Option<i8>>,
         }
 
-        let any: Any = HashMap::from([
-            ("str".to_string(), Any::from("String")),
-            (
-                "nested".to_string(),
-                Any::from(vec![Any::from(1), Any::Null]),
-            ),
-        ])
+        let any: Any = any!({
+            "str": Any::from("String"),
+            "nested": Any::from(vec![Any::from(1), Any::Null]),
+        })
         .into();
 
         let expected = Test {
@@ -859,14 +850,12 @@ mod test {
             array: Vec<Vec<bool>>,
         }
 
-        let any: Any = HashMap::from([(
-            "array".to_string(),
-            Any::from(vec![
-                Any::from(vec![Any::Bool(true), Any::Bool(false)]),
-                Any::from(vec![Any::Bool(true)]),
-            ]),
-        )])
-        .into();
+        let any: Any = any!({
+            "array": [
+                [true, false],
+                [true],
+            ]
+        });
 
         assert_eq!(
             Test {
@@ -883,7 +872,7 @@ mod test {
             undefined: Option<bool>,
         }
 
-        let any: Any = HashMap::from([("undefined".to_string(), Any::Undefined)]).into();
+        let any: Any = any!({"undefined": (Any::Undefined) });
 
         assert_eq!(Test { undefined: None }, from_any(&any).unwrap())
     }
@@ -895,7 +884,7 @@ mod test {
             test: i8,
         }
 
-        let any: Any = HashMap::from([("test".to_string(), Any::Number(Number::Int(1000)))]).into();
+        let any: Any = any!({"test": 1000});
 
         assert!(matches!(
             from_any::<Test>(&any).unwrap_err(),
@@ -910,8 +899,7 @@ mod test {
             test: i8,
         }
 
-        let any: Any =
-            HashMap::from([("test".to_string(), Any::Number(Number::Float(1000.1)))]).into();
+        let any: Any = any!({"test": Any::Number(Number::Float(1000.1))});
 
         let error = from_any::<Test>(&any).unwrap_err();
         match error {

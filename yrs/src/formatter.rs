@@ -2,17 +2,16 @@ use crate::block::{BlockRange, Item, ItemContent, SplittableString, split_str};
 use crate::id_map::{ContentAttribute, ContentAttributes, Diff, IdMap};
 use crate::meta::{ContentIds, ContentMap};
 use crate::slice::BlockSlice;
-use crate::{ClientID, DocHandle, ID, IdSet, OffsetKind, Snapshot, Transaction};
+use crate::{ClientID, DocHandle, ID, IdSet, OffsetKind, Snapshot, Str, Transaction};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::hash::Hash;
 use std::ops::Range;
-use std::sync::Arc;
 
 /// What the delta builder needs from an attribute value: who, and when.
 pub trait AttributeValue: Eq + Hash + 'static {
     /// User id for `insert`/`delete` attributes.
-    fn attributor(&self) -> Option<Arc<str>>;
+    fn attributor(&self) -> Option<Str>;
     /// Timestamp for `insertAt`/`deleteAt` attributes. `0` means not set.
     fn timestamp(&self) -> u64;
 }
@@ -21,7 +20,7 @@ pub trait AttributeValue: Eq + Hash + 'static {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(untagged)]
 pub enum AttrValue {
-    Attributor(Arc<str>),
+    Attributor(Str),
     /// Never `0`.
     Timestamp(u64),
 }
@@ -57,7 +56,7 @@ impl<'de> Deserialize<'de> for AttrValue {
 }
 
 impl AttributeValue for AttrValue {
-    fn attributor(&self) -> Option<Arc<str>> {
+    fn attributor(&self) -> Option<Str> {
         match self {
             AttrValue::Attributor(by) => Some(by.clone()),
             AttrValue::Timestamp(_) => None,
@@ -75,7 +74,7 @@ impl AttributeValue for AttrValue {
 /// No attribute values: for formatters that only mark fragments as attributed.
 impl AttributeValue for () {
     #[inline]
-    fn attributor(&self) -> Option<Arc<str>> {
+    fn attributor(&self) -> Option<Str> {
         None
     }
 
@@ -86,7 +85,7 @@ impl AttributeValue for () {
 }
 
 impl ContentAttribute<AttrValue> {
-    pub fn insert(by: impl Into<Arc<str>>) -> Self {
+    pub fn insert(by: impl Into<Str>) -> Self {
         ContentAttribute::new("insert", AttrValue::Attributor(by.into()))
     }
 
@@ -94,7 +93,7 @@ impl ContentAttribute<AttrValue> {
         ContentAttribute::new("insertAt", AttrValue::Timestamp(ts))
     }
 
-    pub fn delete(by: impl Into<Arc<str>>) -> Self {
+    pub fn delete(by: impl Into<Str>) -> Self {
         ContentAttribute::new("delete", AttrValue::Attributor(by.into()))
     }
 

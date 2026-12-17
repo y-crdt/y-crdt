@@ -7,7 +7,7 @@ use crate::slice::{BlockSlice, ItemSlice};
 use crate::transaction::TransactionState;
 use crate::undo::UndoStack;
 use crate::utils::OptionExt;
-use crate::{Any, Doc, IdSet, Options, Out, Uuid};
+use crate::{Any, Doc, IdSet, Options, Out, Str, Uuid};
 use serde::{Deserialize, Serialize};
 use smallstr::SmallString;
 use std::borrow::Cow;
@@ -19,7 +19,6 @@ use std::hash::Hash;
 use std::ops::{Deref, DerefMut, Range};
 use std::panic;
 use std::ptr::NonNull;
-use std::sync::Arc;
 
 /// Bit flag used to identify [Item::GC].
 pub const BLOCK_GC_REF_NUMBER: u8 = 0;
@@ -1014,7 +1013,7 @@ impl TransactionState {
             item.trim(offset, doc);
         }
 
-        // always try to copy over parent_sub from neighbor - this way we can reuse Arc<str> instead
+        // always try to copy over parent_sub from neighbor - this way we can reuse Str instead
         // of allocating new one every time
         item.parent_sub = match item.left.as_ref().and_then(|left| left.parent_sub.clone()) {
             None => item.right.as_ref().and_then(|left| left.parent_sub.clone()),
@@ -1300,7 +1299,7 @@ pub struct Item {
 
     /// Used only when current item is used by map-like types. In such case this item works as a
     /// key-value entry of a map, and this field contains a key used by map.
-    pub(crate) parent_sub: Option<Arc<str>>,
+    pub(crate) parent_sub: Option<Str>,
 
     /// Bit flag field which contains information about specifics of this item.
     pub(crate) info: ItemFlags,
@@ -1421,7 +1420,7 @@ impl Item {
         right: Option<ItemPtr>,
         right_origin: Option<ID>,
         parent: TypePtr,
-        parent_sub: Option<Arc<str>>,
+        parent_sub: Option<Str>,
         content: ItemContent,
     ) -> Option<Box<Item>> {
         let info = ItemFlags::new(if content.is_countable() {
@@ -1722,7 +1721,7 @@ pub enum ItemContent {
 
     /// Formatting attribute entry. Format attributes are not considered countable and don't
     /// contribute to an overall length of a collection they are applied to.
-    Format(Arc<str>, Box<Any>),
+    Format(Str, Box<Any>),
 
     /// A chunk of text, usually applied by collaborative text insertion.
     String(SplittableString),

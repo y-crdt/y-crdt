@@ -1,3 +1,4 @@
+use crate::Str;
 use crate::any::{Any, Number};
 use serde::ser::{
     SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant, SerializeTuple,
@@ -203,10 +204,9 @@ impl Serializer for AnySerializer {
     where
         T: Serialize,
     {
-        Ok(Any::from(HashMap::from([(
-            variant.to_string(),
-            value.serialize(AnySerializer)?,
-        )])))
+        Ok(Any::Map(
+            HashMap::from([(variant.into(), value.serialize(AnySerializer)?)]).into(),
+        ))
     }
 
     #[inline]
@@ -339,8 +339,8 @@ impl SerializeTupleStruct for AnyArraySerializer {
 }
 
 struct AnyMapSerializer {
-    map: HashMap<String, Any>,
-    next_key: Option<String>,
+    map: HashMap<Str, Any>,
+    next_key: Option<Str>,
 }
 
 impl SerializeMap for AnyMapSerializer {
@@ -352,7 +352,7 @@ impl SerializeMap for AnyMapSerializer {
         T: Serialize,
     {
         self.next_key = Some(match key.serialize(AnySerializer)? {
-            Any::String(s) => s.to_string(),
+            Any::String(s) => s,
             _ => return Err(crate::lib0::Error::InvalidKey),
         });
         Ok(())
@@ -385,8 +385,7 @@ impl SerializeStruct for AnyMapSerializer {
     where
         T: Serialize,
     {
-        self.map
-            .insert(key.to_string(), value.serialize(AnySerializer)?);
+        self.map.insert(key.into(), value.serialize(AnySerializer)?);
         Ok(())
     }
 
@@ -412,11 +411,13 @@ impl SerializeTupleVariant for AnyTupleVariantSerializer {
     }
 
     fn end(self) -> Result<Self::Ok, Self::Error> {
-        Ok(HashMap::from([(
-            self.variant.to_string(),
-            SerializeSeq::end(self.array_serializer)?,
-        )])
-        .into())
+        Ok(Any::Map(
+            HashMap::from([(
+                Str::from(self.variant),
+                SerializeSeq::end(self.array_serializer)?,
+            )])
+            .into(),
+        ))
     }
 }
 
@@ -442,7 +443,7 @@ impl SerializeStructVariant for AnyStructVariantSerializer {
 
     fn end(self) -> Result<Self::Ok, Self::Error> {
         Ok(HashMap::from([(
-            self.variant.to_string(),
+            Str::from(self.variant),
             SerializeStruct::end(self.map_serializer)?,
         )])
         .into())
@@ -452,6 +453,7 @@ impl SerializeStructVariant for AnyStructVariantSerializer {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::any;
     use crate::any::Any;
     use serde::Serialize;
     use serde_json::json;
@@ -513,10 +515,10 @@ mod test {
     #[test]
     fn test_serialize_any_to_map() {
         assert_eq!(
-            serde_json::to_value(&Any::from(HashMap::from([
-                ("key1".into(), Any::from(true)),
-                ("key2".into(), Any::from(1))
-            ])))
+            serde_json::to_value(&any!({
+                "key1": true,
+                "key2": 1
+            }))
             .unwrap(),
             json!({"key1":true, "key2":1})
         );
@@ -525,21 +527,15 @@ mod test {
     #[test]
     fn test_serialize_any_to_complex_map() {
         assert_eq!(
-            serde_json::to_value(&Any::from(HashMap::from([
-                ("key1".into(), Any::from(true)),
-                ("key2".into(), Any::from(1)),
-                (
-                    "key3".into(),
-                    Any::from(HashMap::from([
-                        ("key4".into(), Any::from(true)),
-                        ("key5".into(), Any::from(1))
-                    ]))
-                ),
-                (
-                    "key6".into(),
-                    Any::from(vec![Any::from(true), Any::from(1)])
-                )
-            ])))
+            serde_json::to_value(&any!({
+                "key1": true,
+                "key2": 1,
+                "key3": {
+                    "key4": true,
+                    "key5": 1
+                },
+                "key6": [true, 1]
+            }))
             .unwrap(),
             json!({"key1": true, "key2":1, "key3":{"key4":true, "key5":1}, "key6": [true,1]})
         );
@@ -576,27 +572,24 @@ mod test {
             VariantB,
         }
 
-        let any = Any::from(HashMap::from([
-            ("bool".to_string(), Any::from(true)),
-            ("int".to_string(), Any::from(1)),
-            ("negative_int".to_string(), Any::from(-1)),
-            ("max_int".to_string(), Any::from(i64::MAX)),
-            ("min_int".to_string(), Any::from(i64::MIN)),
-            ("real_number".to_string(), Any::from(-123.2387f64)),
-            ("max_number".to_string(), Any::from(f64::MIN)),
-            ("min_number".to_string(), Any::from(f64::MAX)),
-            ("null".to_string(), Any::Null),
-            ("some".to_string(), Any::from(false)),
-            (
-                "nested".to_string(),
-                Any::from(HashMap::from([
-                    ("int".to_string(), Any::from(100)),
-                    ("other".to_string(), Any::from(100.0)),
-                ])),
-            ),
-            ("enum_a".to_string(), "VariantA".into()),
-            ("enum_b".to_string(), "VariantB".into()),
-        ]));
+        let any = any!({
+            "bool": Any::from(true),
+            "int": Any::from(1),
+            "negative_int": Any::from(-1),
+            "max_int": Any::from(i64::MAX),
+            "min_int": Any::from(i64::MIN),
+            "real_number": Any::from(-123.2387f64),
+            "max_number": Any::from(f64::MIN),
+            "min_number": Any::from(f64::MAX),
+            "null": Any::Null,
+            "some": Any::from(false),
+            "nested": any!({
+                "int": Any::from(100),
+                "other": Any::from(100.0),
+            }),
+            "enum_a": "VariantA",
+            "enum_b": "VariantB"
+        });
 
         assert_eq!(
             any,
@@ -629,19 +622,16 @@ mod test {
             array: Vec<Test>,
         }
 
-        let any: Any = HashMap::from([(
-            "array".to_string(),
-            Any::from(vec![
-                Any::from(HashMap::from([(
-                    "array".to_string(),
-                    Any::Array(Arc::<[Any; 0]>::default()),
-                )])),
-                Any::from(HashMap::from([(
-                    "array".to_string(),
-                    Any::Array(Arc::<[Any; 0]>::default()),
-                )])),
+        let any: Any = any!({
+            "array": Any::from(vec![
+                any!({
+                    "array": Any::Array(Arc::<[Any; 0]>::default()),
+                }),
+                any!({
+                    "array": Any::Array(Arc::<[Any; 0]>::default()),
+                }),
             ]),
-        )])
+        })
         .into();
 
         assert_eq!(
@@ -688,27 +678,24 @@ mod test {
 
     #[test]
     fn test_serialize_any_to_any() {
-        let any = Any::from(HashMap::from([
-            ("bool".to_string(), Any::from(true)),
-            ("int".to_string(), Any::from(1)),
-            ("negative_int".to_string(), Any::from(-1)),
-            ("max_int".to_string(), Any::from(i64::MAX)),
-            ("min_int".to_string(), Any::from(i64::MIN)),
-            ("real_number".to_string(), Any::from(-123.2387f64)),
-            ("max_number".to_string(), Any::from(f64::MIN)),
-            ("min_number".to_string(), Any::from(f64::MAX)),
-            ("null".to_string(), Any::Null),
-            ("some".to_string(), Any::from(false)),
-            (
-                "nested".to_string(),
-                Any::from(HashMap::from([
-                    ("int".to_string(), Any::from(100)),
-                    ("other".to_string(), Any::from(100.0)),
-                ])),
-            ),
-            ("enum_a".to_string(), "VariantA".into()),
-            ("enum_b".to_string(), "VariantB".into()),
-        ]));
+        let any = any!({
+            "bool": Any::from(true),
+            "int": Any::from(1),
+            "negative_int": Any::from(-1),
+            "max_int": Any::from(i64::MAX),
+            "min_int": Any::from(i64::MIN),
+            "real_number": Any::from(-123.2387f64),
+            "max_number": Any::from(f64::MIN),
+            "min_number": Any::from(f64::MAX),
+            "null": Any::Null,
+            "some": Any::from(false),
+            "nested": any!({
+                 "int": Any::from(100),
+                 "other": Any::from(100.0),
+            }),
+            "enum_a": "VariantA",
+            "enum_b": "VariantB",
+        });
 
         assert_eq!(any, to_any(&any.clone()).unwrap())
     }

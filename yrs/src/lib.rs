@@ -739,7 +739,8 @@ pub use crate::weak::{LinkSource, Quotable, QuoteError, Unquote};
 pub type Value = Out;
 
 pub type UndoManager = crate::undo::UndoManager<()>;
-pub type Uuid = std::sync::Arc<str>;
+pub type Str = std::sync::Arc<str>;
+pub type Uuid = Str;
 
 /// Generate random v4 UUID.
 /// (See: https://www.rfc-editor.org/rfc/rfc4122#section-4.4)

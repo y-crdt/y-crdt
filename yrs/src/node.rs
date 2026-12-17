@@ -2,7 +2,7 @@ use crate::block::{Block, ItemContent, ItemPtr};
 use crate::formatter::formatted_len;
 use crate::lib0::{Decode, Decoder, Encode, Encoder};
 use crate::transaction::TransactionState;
-use crate::{Any, ClientID, Doc, ID, In, Origin, Out};
+use crate::{Any, ClientID, Doc, ID, In, Origin, Out, Str};
 use crate::{Assoc, IndexScope, StickyIndex};
 use serde::de::{Error, MapAccess, Unexpected, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -13,9 +13,8 @@ use std::fmt::Formatter;
 use std::hash::Hash;
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
-use std::sync::Arc;
 
-pub type Attrs = HashMap<Arc<str>, Any>;
+pub type Attrs = HashMap<Str, Any>;
 
 /// A wrapper around [Node] cell, supplied with a bunch of convenience methods to operate on both
 /// map-like and array-like contents of a [Node].
@@ -144,7 +143,7 @@ pub struct Node {
     /// - [Map]: all of the map elements are based on this field. The value of each entry points
     ///   to the last modified value.
     /// - [XmlElement]: this field stores attributes assigned to a given XML node.
-    pub(crate) map: HashMap<Arc<str>, ItemPtr>,
+    pub(crate) map: HashMap<Str, ItemPtr>,
 
     /// Unique identifier of a current branch node. It can be contain either a named string - which
     /// means, this branch is a root-level complex data structure - or a block identifier. In latter
@@ -153,7 +152,7 @@ pub struct Node {
     pub(crate) item: Option<ItemPtr>,
 
     /// For root-level types, this is a name of a branch.
-    pub(crate) name: Option<Arc<str>>,
+    pub(crate) name: Option<Str>,
 
     /// A length of an indexed sequence component of a current branch node. Map component elements
     /// are computed on demand.
@@ -183,7 +182,7 @@ impl PartialEq for Node {
 }
 
 impl Node {
-    pub fn new(name: Option<Arc<str>>, type_ref: TypeRef) -> Box<Self> {
+    pub fn new(name: Option<Str>, type_ref: TypeRef) -> Box<Self> {
         Box::new(Self {
             start: None,
             map: HashMap::default(),
@@ -339,12 +338,12 @@ impl Node {
 #[derive(Clone, Ord, PartialOrd, Eq, PartialEq, Hash)]
 pub enum NodeID {
     Nested(ID),
-    Root(Arc<str>),
+    Root(Str),
 }
 
 impl NodeID {
     #[inline]
-    pub fn root<N: Into<Arc<str>>>(name: N) -> Self {
+    pub fn root<N: Into<Str>>(name: N) -> Self {
         NodeID::Root(name.into())
     }
 
@@ -457,9 +456,9 @@ impl From<String> for NodeID {
     }
 }
 
-impl From<Arc<str>> for NodeID {
+impl From<Str> for NodeID {
     #[inline]
-    fn from(name: Arc<str>) -> Self {
+    fn from(name: Str) -> Self {
         NodeID::Root(name)
     }
 }
@@ -524,7 +523,7 @@ pub enum TypeRef {
     Array = TYPE_REFS_ARRAY,
     Map = TYPE_REFS_MAP,
     Text = TYPE_REFS_TEXT,
-    XmlElement(Arc<str>) = TYPE_REFS_XML_ELEMENT,
+    XmlElement(Str) = TYPE_REFS_XML_ELEMENT,
     XmlFragment = TYPE_REFS_XML_FRAGMENT,
     XmlHook = TYPE_REFS_XML_HOOK,
     XmlText = TYPE_REFS_XML_TEXT,
@@ -857,7 +856,7 @@ pub enum TypePtr {
     Node(NodePtr),
 
     /// Temporary state representing top-level type.
-    Named(Arc<str>),
+    Named(Str),
 
     /// Temporary state representing nested-level type.
     ID(ID),
@@ -900,16 +899,16 @@ pub type Path = VecDeque<PathSegment>;
 #[derive(Debug, Clone, PartialEq)]
 pub enum PathSegment {
     /// Key segments are used to inform how to access child shared collections within a [Map] types.
-    Key(Arc<str>),
+    Key(Str),
 
     /// Index segments are used to inform how to access child shared collections within an [Array]
     /// or [XmlElement] types.
     Index(u32),
 }
 
-impl From<Arc<str>> for PathSegment {
+impl From<Str> for PathSegment {
     #[inline]
-    fn from(value: Arc<str>) -> Self {
+    fn from(value: Str) -> Self {
         PathSegment::Key(value)
     }
 }

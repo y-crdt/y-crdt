@@ -10,7 +10,7 @@ use crate::undo::{Scope, UndoStack};
 use crate::update::Update;
 use crate::utils::OptionExt;
 use crate::{
-    Any, Delta, Doc, IdSet, In, NodeID, NodeRef, Out, Snapshot, StateVector, Uuid,
+    Any, Delta, Doc, IdSet, In, NodeID, NodeRef, Out, Snapshot, StateVector, Str, Uuid,
     merge_updates_v1, merge_updates_v2,
 };
 use smallvec::SmallVec;
@@ -20,7 +20,6 @@ use std::fmt::Formatter;
 use std::hash::Hash;
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::OnceLock;
 // ReadTxn and WriteTxn traits have been replaced by generic impl blocks on Transaction<D>.
 // Use Transaction<&Doc> for read-only access and Transaction<&mut Doc> for read-write access.
@@ -122,7 +121,7 @@ pub struct TransactionState {
     pub(crate) cleanups: IdSet,
     /// All types that were directly modified (property added or child inserted/deleted).
     /// New types are not included in this Set.
-    pub(crate) changed: HashMap<NodePtr, HashSet<Option<Arc<str>>>>,
+    pub(crate) changed: HashMap<NodePtr, HashSet<Option<Str>>>,
     pub(crate) changed_parent_types: Vec<NodePtr>,
     pub(crate) subdocs: Option<Box<Subdocs>>,
     pub(crate) origin: Option<Origin>,
@@ -430,7 +429,7 @@ impl<D: DocHandle> Transaction<D> {
     }
 
     /// Nodes directly modified by this transaction, with their changed keys (`None` = children).
-    pub fn modified(&self) -> impl Iterator<Item = (NodeRef<&Self>, &HashSet<Option<Arc<str>>>)> {
+    pub fn modified(&self) -> impl Iterator<Item = (NodeRef<&Self>, &HashSet<Option<Str>>)> {
         let changed = self.state.as_deref().map(|s| s.changed.iter());
         changed
             .into_iter()
@@ -457,7 +456,7 @@ impl<D: DocHandle> Transaction<D> {
     }
 
     /// Keys changed within a `node`, if it was directly modified by this transaction.
-    fn changed_keys(&self, node: NodeID) -> Option<&HashSet<Option<Arc<str>>>> {
+    fn changed_keys(&self, node: NodeID) -> Option<&HashSet<Option<Str>>> {
         let state = self.state.as_deref()?;
         if state.changed.is_empty() {
             return None;
@@ -481,7 +480,7 @@ impl<D: DocHandle> Transaction<D> {
     }
 
     /// Attribute keys of a `node` changed by this transaction.
-    pub fn keys_changed<N: Into<NodeID>>(&self, node: N) -> impl Iterator<Item = &Arc<str>> {
+    pub fn keys_changed<N: Into<NodeID>>(&self, node: N) -> impl Iterator<Item = &Str> {
         self.changed_keys(node.into())
             .into_iter()
             .flatten()
@@ -1056,7 +1055,7 @@ impl TransactionState {
         &mut self,
         doc: &mut Doc,
         parent: NodePtr,
-        key: Arc<str>,
+        key: Str,
         value: In,
     ) -> Option<ItemPtr> {
         let left = parent.map.get(&key).copied();
@@ -1222,8 +1221,8 @@ impl TransactionState {
         doc: &mut Doc,
         mut start: Option<ItemPtr>,
         curr: Option<ItemPtr>,
-        start_attrs: &HashMap<Arc<str>, Box<Any>>,
-        curr_attrs: &mut HashMap<Arc<str>, Box<Any>>,
+        start_attrs: &HashMap<Str, Box<Any>>,
+        curr_attrs: &mut HashMap<Str, Box<Any>>,
     ) -> usize {
         if !doc.options.cleanup_formatting {
             return 0;
@@ -1289,7 +1288,7 @@ impl TransactionState {
         &mut self,
         _doc: &Doc,
         parent: NodePtr,
-        parent_sub: Option<Arc<str>>,
+        parent_sub: Option<Str>,
     ) {
         let trigger = if let Some(ptr) = parent.item {
             !self.insert_set.contains(ptr.id()) && !ptr.is_deleted()
@@ -1352,7 +1351,7 @@ impl<D: DocHandle> Transaction<D> {
 }
 
 /// Iterator struct used to traverse over all of the root level types defined in a corresponding [Doc].
-pub struct RootRefs<'doc>(std::collections::hash_map::Iter<'doc, Arc<str>, Box<Node>>);
+pub struct RootRefs<'doc>(std::collections::hash_map::Iter<'doc, Str, Box<Node>>);
 
 impl<'doc> Iterator for RootRefs<'doc> {
     type Item = (&'doc str, Out);
