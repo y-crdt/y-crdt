@@ -5,7 +5,7 @@ use rand::{Rng, RngCore, SeedableRng};
 use std::cell::Cell;
 use std::collections::HashMap;
 use yrs::lib0::{Cursor, Decode, Read};
-use yrs::{Doc, In, TransactionMut, Update};
+use yrs::{Doc, In, Str, TransactionMut, Update};
 
 const N: usize = 6000;
 const SQRT_N: usize = 77 * 20;
@@ -364,8 +364,8 @@ fn b3_1(txn: &mut TransactionMut, i: usize) {
 
 fn b3_2(txn: &mut TransactionMut, i: usize) {
     let mut o = HashMap::with_capacity(2);
-    o.insert("name".to_string(), i.to_string());
-    o.insert("address".to_string(), "here".to_string());
+    o.insert(Str::from("name"), i.to_string());
+    o.insert(Str::from("address"), "here".to_string());
 
     txn.node_mut("map").unwrap().insert_attr("v", In::from(o));
 }
