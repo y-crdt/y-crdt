@@ -42,6 +42,10 @@ name = "benches"
 harness = false
 
 [[bench]]
+name = "block_lookup"
+harness = false
+
+[[bench]]
 name = "id_set"
 harness = false
 
