@@ -7,7 +7,7 @@ use yrs::test_utils::{RngExt, attribute_all, exchange_updates, on_commit, run_sc
 use yrs::{
     Any, Attribute, Attribution, AttributionsFormatter, ClientID, ContentAttribute, ContentIds,
     ContentMap, Delta, DeltaOptions, Doc, IdMap, IdSet, In, NodeRef, OffsetKind, Op, Options, Out,
-    Snapshot, SnapshotFormatter, StateVector, Transaction, TransactionMut, Update, any,
+    Snapshot, SnapshotFormatter, StateVector, Str, Transaction, TransactionMut, Update, any,
 };
 
 #[test]
@@ -1163,7 +1163,7 @@ fn empty_delta_chunks() {
     let mut doc = Doc::with_client_id(1);
     let mut txn = doc.transact_mut();
 
-    let bold = Attrs::from([(Arc::from("bold"), Any::from(true))]);
+    let bold = Attrs::from([(Str::from("bold"), Any::from(true))]);
     let delta = Delta::new()
         .insert_text("a")
         .insert_text_fmt("", &bold)

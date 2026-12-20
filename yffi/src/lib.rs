@@ -12,7 +12,7 @@ use yrs::lib0::{Decode, Encode, EncoderV1};
 use yrs::node::{Attrs, NodePtr, PathSegment};
 use yrs::{
     Any, Assoc, AttrOp, ClientID, Delta, DeltaOptions, ID, In, JsonPath, JsonPathEval, LinkSource,
-    NoReporter, NodeID, NodeRef, Op, Options, Reporter, Snapshot, StateVector, StickyIndex,
+    NoReporter, NodeID, NodeRef, Op, Options, Reporter, Snapshot, StateVector, StickyIndex, Str,
     Subdocs, Update,
 };
 
@@ -493,7 +493,7 @@ pub unsafe extern "C" fn ytransaction_subdoc(
     let Some(guid) = to_str(guid) else {
         return null_mut();
     };
-    match (*txn).read().subdoc(&Arc::from(guid)) {
+    match (*txn).read().subdoc(&Str::from(guid)) {
         Some(doc) => doc as *const Doc as *mut Doc,
         None => null_mut(),
     }
@@ -1064,7 +1064,10 @@ unsafe fn to_op(op: YDeltaOp, outs: &mut Outs) -> Option<Op<In<'static>>> {
             attribution,
         },
         Y_OP_INSERT => {
-            let YItems { items: mut ptr, len } = op.value.items;
+            let YItems {
+                items: mut ptr,
+                len,
+            } = op.value.items;
             let mut items = Vec::with_capacity(len as usize);
             for _ in 0..len {
                 items.push(to_in(ptr.read(), outs)?);

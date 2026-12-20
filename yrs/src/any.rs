@@ -1,5 +1,5 @@
-use crate::Str;
 use crate::lib0::{Error, Read, Write};
+use crate::{Bytes, Str};
 use serde::de::Visitor;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::cmp::PartialEq;
@@ -20,7 +20,7 @@ pub enum Any {
     Bool(bool),
     Number(Number),
     String(Str),
-    Buffer(Arc<[u8]>),
+    Buffer(Bytes),
     Array(Arc<[Any]>),
     Map(Arc<HashMap<Str, Any>>),
 }
@@ -57,7 +57,7 @@ impl Any {
             // CASE 119: string
             119 => {
                 let str = decoder.read_string()?;
-                Any::String(Arc::from(str))
+                Any::String(Str::from(str))
             }
             // CASE 118: Map<string,Any>
             118 => {
@@ -85,7 +85,7 @@ impl Any {
                 Any::Array(Arc::from(arr))
             }
             // CASE 116: buffer
-            116 => Any::Buffer(Arc::from(decoder.read_buf()?)),
+            116 => Any::Buffer(Bytes::from(decoder.read_buf()?)),
             _ => return Err(Error::UnexpectedValue),
         })
     }
@@ -732,7 +732,7 @@ impl TryFrom<Any> for Str {
 impl From<Vec<u8>> for Any {
     #[inline]
     fn from(value: Vec<u8>) -> Self {
-        Any::Buffer(Arc::from(value))
+        Any::Buffer(Bytes::from(value))
     }
 }
 
@@ -768,7 +768,7 @@ impl TryFrom<Any> for Arc<[u8]> {
 impl From<&[u8]> for Any {
     #[inline]
     fn from(value: &[u8]) -> Self {
-        Any::Buffer(Arc::from(value))
+        Any::Buffer(Bytes::from(value))
     }
 }
 
