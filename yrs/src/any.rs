@@ -750,7 +750,7 @@ impl TryFrom<Any> for Vec<u8> {
 impl From<Arc<[u8]>> for Any {
     #[inline]
     fn from(value: Arc<[u8]>) -> Self {
-        Any::Buffer(value)
+        Any::Buffer(value.into())
     }
 }
 
@@ -759,7 +759,7 @@ impl TryFrom<Any> for Arc<[u8]> {
 
     fn try_from(v: Any) -> Result<Self, Self::Error> {
         match v {
-            Any::Buffer(value) => Ok(value),
+            Any::Buffer(value) => Ok(value.into()),
             other => Err(other),
         }
     }

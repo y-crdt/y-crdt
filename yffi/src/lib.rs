@@ -7,7 +7,6 @@ use std::fmt::Write;
 use std::ops::Bound;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{null, null_mut};
-use std::sync::Arc;
 use yrs::lib0::{Decode, Encode, EncoderV1};
 use yrs::node::{Attrs, NodePtr, PathSegment};
 use yrs::{

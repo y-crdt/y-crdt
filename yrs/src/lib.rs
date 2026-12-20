@@ -665,6 +665,7 @@ mod utils;
 
 pub mod any;
 pub mod atomic;
+pub mod bytes;
 mod cursor;
 mod delta;
 mod gc;
@@ -740,7 +741,7 @@ pub type Value = Out;
 
 pub type UndoManager = crate::undo::UndoManager<()>;
 pub type Str = std::sync::Arc<str>;
-pub type Bytes = std::sync::Arc<[u8]>;
+pub type Bytes = bytes::Bytes;
 pub type Uuid = Str;
 
 /// Generate random v4 UUID.

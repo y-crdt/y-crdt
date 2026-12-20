@@ -76,6 +76,11 @@ impl Serializer for AnySerializer {
     type SerializeStructVariant = AnyStructVariantSerializer;
 
     #[inline]
+    fn is_human_readable(&self) -> bool {
+        false
+    }
+
+    #[inline]
     fn serialize_bool(self, v: bool) -> Result<Self::Ok, Self::Error> {
         Ok(Any::Bool(v))
     }
