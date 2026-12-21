@@ -139,8 +139,13 @@ impl Bytes {
         self.0.get() as u8 == INLINE_FLAG as u8
     }
 
-    /// Get byte slice, current [Bytes] represent.
+    /// Check if two [Bytes] instances are exactly the same, including their representation.
     #[inline]
+    pub fn exact(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+
+    /// Get byte slice, current [Bytes] represent.
     pub fn as_slice(&self) -> &[u8] {
         let raw = self.0.get();
         if self.is_static() {

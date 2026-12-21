@@ -2069,7 +2069,8 @@ fn update_format(formats: &mut Attrs, key: &Str, value: &Any) {
 
 #[cfg(test)]
 mod test {
-    use crate::{ClientID, Delta, Doc, ID, In, Out, any};
+    use crate::lib0::Decode;
+    use crate::{ClientID, Delta, Doc, ID, In, Out, StateVector, Update, any, str};
     use serde::Deserialize;
 
     #[derive(Debug, Deserialize, PartialEq)]
@@ -2148,5 +2149,42 @@ mod test {
         assert_eq!(id(root.get(1)), child.into());
         assert_eq!(id(root.attr("key")), attr.into());
         assert_eq!(id(txn.node(child).unwrap().get(0)), nested.into());
+    }
+
+    #[test]
+    fn key_are_inherited() {
+        let mut d1 = Doc::with_client_id(1);
+        let mut d2 = Doc::with_client_id(2);
+
+        let key = str!("a-fairly-long-field");
+        assert!(key.is_static(), "'{}' str is originally static", key);
+
+        let update = |doc: &mut Doc, value: u32| {
+            let mut txn = doc.transact_mut();
+            let mut node = txn.node_mut("test").unwrap();
+            node.insert_attr(key.clone(), value);
+            txn.encode_diff_v1(&StateVector::default())
+        };
+
+        update(&mut d1, 1);
+        let u = update(&mut d2, 2);
+
+        let mut txn = d1.transact_mut();
+        // update decoding cannot infer that Str is static
+        txn.apply_update(Update::decode_v1(u.as_slice()).unwrap())
+            .unwrap();
+
+        let node = txn.node("test").unwrap();
+
+        // we want to confirm that all of the map keys are static (inherited from first insert)
+        for (k, v) in node.ptr.map.iter() {
+            assert!(k.is_static());
+            let mut curr = Some(*v);
+            while let Some(item) = curr {
+                let sub = item.parent_sub.as_ref().unwrap();
+                assert!(sub.is_static(), "'{}' str is static", key);
+                curr = item.left;
+            }
+        }
     }
 }

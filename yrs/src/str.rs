@@ -1,6 +1,8 @@
 use crate::Bytes;
-use serde::{Deserialize, Serialize};
+use serde::de::Visitor;
+use serde::{Deserialize, Serialize, de};
 use std::borrow::Borrow;
+use std::fmt;
 use std::fmt::{Debug, Display, Formatter};
 use std::hash::{Hash, Hasher};
 use std::ops::Deref;
@@ -25,33 +27,46 @@ impl Hash for Str {
 impl Str {
     /// Creates a [Str] from a static string slice.
     /// The string is stored as a pointer without a need to reference count.
+    #[inline]
     pub fn from_static(str: &'static &'static str) -> Self {
         let bytes: &'static &'static [u8] = unsafe { std::mem::transmute(str) };
         Str(Bytes::from_static(bytes))
     }
 
     /// Does current [Str] instance hold its content inline?
+    #[inline]
     pub fn is_inline(&self) -> bool {
         self.0.is_inline()
     }
 
     /// Does current [Str] contents refer to static memory? (e.g. created with [Str::from_static])
+    #[inline]
     pub fn is_static(&self) -> bool {
         self.0.is_static()
     }
+
     /// Does current [Str] allocated its contents on the heap?
+    #[inline]
     pub fn is_heap(&self) -> bool {
         self.0.is_heap()
     }
 
     /// Is current [Str] empty?
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
     /// Returns a length of [Str] in bytes.
+    #[inline]
     pub fn len(&self) -> usize {
         self.0.len()
+    }
+
+    /// Check if two [Str] instances are exactly the same, including their representation.
+    #[inline]
+    pub fn exact(&self, other: &Self) -> bool {
+        self.0.exact(&other.0)
     }
 
     /// Returns an `&str` representation of this [Str].
@@ -178,7 +193,23 @@ impl<'de> Deserialize<'de> for Str {
     where
         D: serde::Deserializer<'de>,
     {
-        let s = <&str>::deserialize(deserializer)?;
-        Ok(Str(Bytes::from(s.as_bytes())))
+        struct StrVisitor;
+        impl<'de> Visitor<'de> for StrVisitor {
+            type Value = Str;
+            fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+                f.write_str("a string")
+            }
+
+            #[inline]
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Str, E> {
+                Ok(Str::from(v))
+            }
+
+            #[inline]
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Str, E> {
+                Ok(Str::from(v))
+            }
+        }
+        deserializer.deserialize_str(StrVisitor)
     }
 }

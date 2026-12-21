@@ -1013,14 +1013,6 @@ impl TransactionState {
             item.trim(offset, doc);
         }
 
-        // always try to copy over parent_sub from neighbor - this way we can reuse Str instead
-        // of allocating new one every time
-        item.parent_sub = match item.left.as_ref().and_then(|left| left.parent_sub.clone()) {
-            None => item.right.as_ref().and_then(|left| left.parent_sub.clone()),
-            parent_sub => parent_sub,
-        }
-        .or(item.parent_sub);
-
         let mut parent = match &item.parent {
             TypePtr::Node(branch) => *branch,
             TypePtr::Named(name) => {
@@ -1049,9 +1041,16 @@ impl TransactionState {
             let right = left.right;
             item.right = right;
             left.right = Some(item_ptr);
+            item.parent_sub = left.parent_sub.clone(); // inherit the parent_sub string
         } else {
             item.right = if let Some(parent_sub) = item.parent_sub.as_ref() {
-                let mut r = parent.map.get(parent_sub).copied();
+                let mut r = match parent.map.get_key_value(parent_sub) {
+                    Some((k, v)) => {
+                        item.parent_sub = Some(k.clone()); // inherit the parent_sub string
+                        Some(*v)
+                    }
+                    None => None,
+                };
                 while let Some(right) = r {
                     if right.left.is_some() {
                         r = right.left;

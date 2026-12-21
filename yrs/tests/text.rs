@@ -1,6 +1,5 @@
 use fastrand::Rng;
 use std::collections::HashMap;
-use std::sync::Arc;
 use yrs::lib0::{Decode, Encode};
 use yrs::node::Attrs;
 use yrs::test_utils::{RngExt, attribute_all, exchange_updates, on_commit, run_scenario};

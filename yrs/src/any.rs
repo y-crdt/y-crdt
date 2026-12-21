@@ -1145,7 +1145,7 @@ mod test {
             "a-very-long-field-name": 2 // static string, never allocates
         });
         let Any::Map(entries) = a else { unreachable!() };
-        for (k, v) in entries.iter() {
+        for (k, _) in entries.iter() {
             assert!(!k.is_heap()); // none of them are heap alloc
         }
     }
