@@ -682,6 +682,7 @@ mod reporter;
 mod slice;
 mod state_vector;
 mod sticky_index;
+mod str;
 pub mod sync;
 #[doc(hidden)]
 pub mod test_utils;
@@ -740,7 +741,7 @@ pub use crate::weak::{LinkSource, Quotable, QuoteError, Unquote};
 pub type Value = Out;
 
 pub type UndoManager = crate::undo::UndoManager<()>;
-pub type Str = std::sync::Arc<str>;
+pub type Str = str::Str;
 pub type Bytes = bytes::Bytes;
 pub type Uuid = Str;
 

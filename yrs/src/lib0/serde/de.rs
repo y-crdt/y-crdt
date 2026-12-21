@@ -609,7 +609,7 @@ impl<'de> Deserializer<'de> for Any {
         V: Visitor<'de>,
     {
         match self {
-            Any::String(s) => visitor.visit_enum(s.as_ref().into_deserializer()),
+            Any::String(s) => visitor.visit_enum(s.as_str().into_deserializer()),
             Any::Map(m) => visitor.visit_enum(MapAccessDeserializer::new(MapDeserializer::new(
                 Arc::unwrap_or_clone(m)
                     .into_iter()

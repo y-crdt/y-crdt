@@ -64,7 +64,7 @@ mod test {
             any::<bool>().prop_map(Any::Bool),
             any::<f64>().prop_map(Any::from),
             any::<i64>().prop_map(Any::from),
-            any::<crate::Str>().prop_map(Any::from),
+            any::<String>().prop_map(Any::from),
             any::<Vec<u8>>().prop_map(Any::from),
         ]
         .boxed();

@@ -300,7 +300,7 @@ impl StickyIndex {
             }
             IndexScope::Absolute(NodeID::Root(name)) => {
                 // position at the beginning/end of a root type
-                let branch = doc.types.get(name.as_ref())?;
+                let branch = doc.types.get(name)?;
                 NodePtr::from(branch)
             }
         };

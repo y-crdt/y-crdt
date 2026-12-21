@@ -2,7 +2,6 @@ use crate::DocHandle;
 use crate::doc::ERR_ATTACHED;
 use js_sys::{Array, BigInt, Object, Reflect, Uint8Array};
 use std::collections::HashMap;
-use std::sync::Arc;
 use wasm_bindgen::__rt::WasmPtr;
 use wasm_bindgen::convert::RefMutFromWasmAbi;
 use wasm_bindgen::{JsCast, JsValue};
@@ -306,7 +305,7 @@ pub fn delta_from_js<'a>(
         return Err(err("invalid delta: expected an object"));
     }
     let mut delta = Delta::<In>::default();
-    delta.name = get(js, "name").as_string().map(Arc::from);
+    delta.name = get(js, "name").as_string().map(Str::from);
     let children = get(js, "children");
     if Array::is_array(&children) {
         for child in children.unchecked_ref::<Array>().iter() {
@@ -376,7 +375,7 @@ pub fn options_from_js(js: &JsValue) -> Options {
     if let Some(guid) = get(js, "guid").as_string() {
         options.guid = guid.into();
     }
-    options.collection_id = get(js, "collectionid").as_string().map(Arc::from);
+    options.collection_id = get(js, "collectionid").as_string().map(Str::from);
     options.skip_gc = get(js, "gc").as_bool() == Some(false);
     options.auto_load = get(js, "autoLoad").as_bool() == Some(true);
     options.should_load = get(js, "shouldLoad").as_bool() != Some(false);

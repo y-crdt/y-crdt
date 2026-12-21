@@ -236,7 +236,7 @@ impl Doc {
 
     pub fn node(&self, node_id: NodeID) -> Option<NodePtr> {
         match node_id.into() {
-            NodeID::Root(name) => Some(NodePtr::from(self.types.get(name.as_ref())?)),
+            NodeID::Root(name) => Some(NodePtr::from(self.types.get(&name)?)),
             NodeID::Nested(id) => {
                 let item = self.blocks.get_item(&id)?;
                 if item.is_deleted() {

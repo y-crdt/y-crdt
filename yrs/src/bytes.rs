@@ -128,7 +128,7 @@ impl Bytes {
 
     /// Does current [Bytes] contents refer to static memory? (e.g. created with [Bytes::from_static])
     #[inline]
-    fn is_static(&self) -> bool {
+    pub fn is_static(&self) -> bool {
         self.0.get() & TAG_MASK == TAG_STATIC
     }
 

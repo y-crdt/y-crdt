@@ -698,7 +698,7 @@ impl TryFrom<Any> for String {
 
     fn try_from(v: Any) -> Result<Self, Self::Error> {
         match v {
-            Any::String(value) => Ok(String::from(value.as_ref())),
+            Any::String(value) => Ok(value.into()),
             other => Err(other),
         }
     }
@@ -912,6 +912,12 @@ macro_rules! any_internal {
 
     (@object $object:ident () () ()) => {};
 
+    // Insert the current entry with a literal key (a static `Str`) followed by trailing comma.
+    (@object $object:ident [$key:literal] ($value:expr) , $($rest:tt)*) => {
+        let _ = $object.insert($crate::Str::from_static(&$key), $value);
+        any_internal!(@object $object () ($($rest)*) ($($rest)*));
+    };
+
     // Insert the current entry followed by trailing comma.
     (@object $object:ident [$($key:tt)+] ($value:expr) , $($rest:tt)*) => {
         let _ = $object.insert(($($key)+).into(), $value);
@@ -921,6 +927,11 @@ macro_rules! any_internal {
     // Current entry followed by unexpected token.
     (@object $object:ident [$($key:tt)+] ($value:expr) $unexpected:tt $($rest:tt)*) => {
         any_unexpected!($unexpected);
+    };
+
+    // Insert the last entry with a literal key (a static `Str`) without trailing comma.
+    (@object $object:ident [$key:literal] ($value:expr)) => {
+        let _ = $object.insert($crate::Str::from_static(&$key), $value);
     };
 
     // Insert the last entry without trailing comma.
@@ -1125,5 +1136,23 @@ mod test {
         assert_eq!(hex(Number::Float(f64::NAN)), "7b7ff8000000000000");
         assert_eq!(hex(Number::Float(f64::INFINITY)), "7c7f800000");
         assert_eq!(hex(Number::Float(f64::NEG_INFINITY)), "7cff800000");
+    }
+
+    #[test]
+    fn any_macro_strings_are_never_allocating() {
+        let a = any!({
+            "short": 1, // inlined
+            "a-very-long-field-name": 2 // static string, never allocates
+        });
+        let Any::Map(entries) = a else { unreachable!() };
+        for (k, v) in entries.iter() {
+            assert!(!k.is_heap()); // none of them are heap alloc
+        }
+    }
+
+    #[test]
+    fn str_macro_is_never_allocating() {
+        assert!(crate::str!("short").is_inline());
+        assert!(crate::str!("a-very-long-string-value").is_static());
     }
 }
