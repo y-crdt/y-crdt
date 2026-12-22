@@ -66,7 +66,7 @@ Doc`, including `Doc::transact_mut`.
   variants) or via custom `Reporter` trait API implementation.
 - `Awareness` have been remade into trait, which can be implemented by user code. The default implementation is
   `AwarenessMap`.
-- Removed types: `WriteTxn`, `ReadTxn`, `Observer`, `Observable`.
+- Removed types: `WriteTxn`, `ReadTxn`, `Observer`, `Observable`, `AtomicRef` (together with the `atomic` module).
 - Removed `SharedRef`, `RootRef`, `GetString`, `ToJson` and `IndexedSequence` traits and `Text`, `Array`, `Map`, `Xml`,
   `XmlFragment` types. All their methods are now part of standard `NodeRef` API.
 - All `Prelim`-related types are now removed. Use `In` and `Delta<In>` instead.
