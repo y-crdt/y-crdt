@@ -74,7 +74,7 @@ jobs:
           version: 'v0.15.0'
 
       - name: build wasm
-        run: wasm-pack build --release --target nodejs ./ywasm
+        run: cd ./ywasm/js && npm i && npm run build && npm run types
 
       - name: test web assembly
         run: cd ./tests-wasm && npm i && npm test

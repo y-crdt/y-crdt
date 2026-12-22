@@ -1,5 +1,5 @@
-use crate::encoding::read::{Error, Read};
-use crate::encoding::write::Write;
+use crate::lib0::{Error, Read, Write};
+use crate::{Bytes, Str};
 use serde::de::Visitor;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::cmp::PartialEq;
@@ -12,17 +12,17 @@ pub const F64_MAX_SAFE_INTEGER: f64 = (i64::pow(2, 53) - 1) as f64;
 pub const F64_MIN_SAFE_INTEGER: f64 = -F64_MAX_SAFE_INTEGER;
 
 /// Any is an enum with a potentially associated value that is used to represent JSON values
-/// and supports efficient encoding of those values.
+/// and supports efficient lib0 of those values.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Any {
     Null,
     Undefined,
     Bool(bool),
     Number(Number),
-    String(Arc<str>),
-    Buffer(Arc<[u8]>),
+    String(Str),
+    Buffer(Bytes),
     Array(Arc<[Any]>),
-    Map(Arc<HashMap<String, Any>>),
+    Map(Arc<HashMap<Str, Any>>),
 }
 
 impl Any {
@@ -57,7 +57,7 @@ impl Any {
             // CASE 119: string
             119 => {
                 let str = decoder.read_string()?;
-                Any::String(Arc::from(str))
+                Any::String(Str::from(str))
             }
             // CASE 118: Map<string,Any>
             118 => {
@@ -68,7 +68,7 @@ impl Any {
                 map.try_reserve(len)?;
                 for _ in 0..len {
                     let key = decoder.read_string()?;
-                    map.insert(key.to_owned(), Any::decode(decoder)?);
+                    map.insert(key.into(), Any::decode(decoder)?);
                 }
                 Any::Map(Arc::new(map))
             }
@@ -85,7 +85,7 @@ impl Any {
                 Any::Array(Arc::from(arr))
             }
             // CASE 116: buffer
-            116 => Any::Buffer(Arc::from(decoder.read_buf()?)),
+            116 => Any::Buffer(Bytes::from(decoder.read_buf()?)),
             _ => return Err(Error::UnexpectedValue),
         })
     }
@@ -120,8 +120,8 @@ impl Any {
     // prefix with writeVarUint). The remaining 7 bits are divided as follows:
     // [0-30]   the beginning of the data range is used for custom purposes
     //          (defined by the function that uses this library)
-    // [31-127] the end of the data range is used for data encoding by
-    //          lib0/encoding.js
+    // [31-127] the end of the data range is used for data lib0 by
+    //          lib0/lib0.js
     pub fn encode<W: Write>(&self, encoder: &mut W) {
         match self {
             Any::Undefined => {
@@ -232,6 +232,41 @@ impl Any {
             _ => None,
         }
     }
+
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Any::Number(number) => number.as_i64(),
+            _ => None,
+        }
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Any::Number(number) => number.as_f64(),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&Str> {
+        match self {
+            Any::String(string) => Some(string),
+            _ => None,
+        }
+    }
+
+    pub fn as_slice(&self) -> Option<&[Any]> {
+        match self {
+            Any::Array(array) => Some(array.as_ref()),
+            _ => None,
+        }
+    }
+
+    pub fn as_map(&self) -> Option<&HashMap<Str, Any>> {
+        match self {
+            Any::Map(entries) => Some(&**entries),
+            _ => None,
+        }
+    }
 }
 
 impl std::fmt::Display for Any {
@@ -318,11 +353,7 @@ impl Number {
         match self {
             Number::Int(value) => {
                 let n = value as f64;
-                if n as i64 == value {
-                    Some(n)
-                } else {
-                    None
-                }
+                if n as i64 == value { Some(n) } else { None }
             }
             Number::Float(value) => Some(value),
         }
@@ -441,7 +472,7 @@ impl std::fmt::Display for Number {
 
 pub enum AnyIter<'a> {
     Array(std::slice::Iter<'a, Any>),
-    Map(std::collections::hash_map::Iter<'a, String, Any>),
+    Map(std::collections::hash_map::Iter<'a, Str, Any>),
 }
 
 impl<'a> Iterator for AnyIter<'a> {
@@ -490,7 +521,7 @@ pub enum AnyIntoIter {
     Array(AnyArrayIter),
     //TODO: we need to clone the map, because we need to consume its iterator
     // try to figure out something better
-    Map(std::collections::hash_map::IntoIter<String, Any>),
+    Map(std::collections::hash_map::IntoIter<Str, Any>),
 }
 
 impl From<Arc<[Any]>> for AnyIntoIter {
@@ -499,14 +530,14 @@ impl From<Arc<[Any]>> for AnyIntoIter {
     }
 }
 
-impl From<Arc<HashMap<String, Any>>> for AnyIntoIter {
-    fn from(value: Arc<HashMap<String, Any>>) -> Self {
+impl From<Arc<HashMap<Str, Any>>> for AnyIntoIter {
+    fn from(value: Arc<HashMap<Str, Any>>) -> Self {
         Self::Map((&*value).clone().into_iter())
     }
 }
 
 impl Iterator for AnyIntoIter {
-    type Item = (Option<String>, Any);
+    type Item = (Option<Str>, Any);
 
     fn next(&mut self) -> Option<Self::Item> {
         match self {
@@ -667,7 +698,7 @@ impl TryFrom<Any> for String {
 
     fn try_from(v: Any) -> Result<Self, Self::Error> {
         match v {
-            Any::String(value) => Ok(String::from(value.as_ref())),
+            Any::String(value) => Ok(value.into()),
             other => Err(other),
         }
     }
@@ -680,14 +711,14 @@ impl From<&str> for Any {
     }
 }
 
-impl From<Arc<str>> for Any {
+impl From<Str> for Any {
     #[inline]
-    fn from(value: Arc<str>) -> Self {
+    fn from(value: Str) -> Self {
         Any::String(value.clone())
     }
 }
 
-impl TryFrom<Any> for Arc<str> {
+impl TryFrom<Any> for Str {
     type Error = Any;
 
     fn try_from(v: Any) -> Result<Self, Self::Error> {
@@ -701,7 +732,7 @@ impl TryFrom<Any> for Arc<str> {
 impl From<Vec<u8>> for Any {
     #[inline]
     fn from(value: Vec<u8>) -> Self {
-        Any::Buffer(Arc::from(value))
+        Any::Buffer(Bytes::from(value))
     }
 }
 
@@ -719,7 +750,7 @@ impl TryFrom<Any> for Vec<u8> {
 impl From<Arc<[u8]>> for Any {
     #[inline]
     fn from(value: Arc<[u8]>) -> Self {
-        Any::Buffer(value)
+        Any::Buffer(value.into())
     }
 }
 
@@ -728,7 +759,7 @@ impl TryFrom<Any> for Arc<[u8]> {
 
     fn try_from(v: Any) -> Result<Self, Self::Error> {
         match v {
-            Any::Buffer(value) => Ok(value),
+            Any::Buffer(value) => Ok(value.into()),
             other => Err(other),
         }
     }
@@ -737,7 +768,7 @@ impl TryFrom<Any> for Arc<[u8]> {
 impl From<&[u8]> for Any {
     #[inline]
     fn from(value: &[u8]) -> Self {
-        Any::Buffer(Arc::from(value))
+        Any::Buffer(Bytes::from(value))
     }
 }
 
@@ -766,6 +797,19 @@ where
     }
 }
 
+impl<T> From<HashMap<Str, T>> for Any
+where
+    T: Into<Any>,
+{
+    fn from(v: HashMap<Str, T>) -> Any {
+        let mut map = HashMap::with_capacity(v.len());
+        for (key, value) in v {
+            map.insert(key, value.into());
+        }
+        Any::Map(Arc::new(map))
+    }
+}
+
 impl<T> From<HashMap<String, T>> for Any
 where
     T: Into<Any>,
@@ -773,7 +817,7 @@ where
     fn from(v: HashMap<String, T>) -> Any {
         let mut map = HashMap::with_capacity(v.len());
         for (key, value) in v {
-            map.insert(key, value.into());
+            map.insert(key.into(), value.into());
         }
         Any::Map(Arc::new(map))
     }
@@ -868,6 +912,12 @@ macro_rules! any_internal {
 
     (@object $object:ident () () ()) => {};
 
+    // Insert the current entry with a literal key (a static `Str`) followed by trailing comma.
+    (@object $object:ident [$key:literal] ($value:expr) , $($rest:tt)*) => {
+        let _ = $object.insert($crate::Str::from_static(&$key), $value);
+        any_internal!(@object $object () ($($rest)*) ($($rest)*));
+    };
+
     // Insert the current entry followed by trailing comma.
     (@object $object:ident [$($key:tt)+] ($value:expr) , $($rest:tt)*) => {
         let _ = $object.insert(($($key)+).into(), $value);
@@ -877,6 +927,11 @@ macro_rules! any_internal {
     // Current entry followed by unexpected token.
     (@object $object:ident [$($key:tt)+] ($value:expr) $unexpected:tt $($rest:tt)*) => {
         any_unexpected!($unexpected);
+    };
+
+    // Insert the last entry with a literal key (a static `Str`) without trailing comma.
+    (@object $object:ident [$key:literal] ($value:expr)) => {
+        let _ = $object.insert($crate::Str::from_static(&$key), $value);
     };
 
     // Insert the last entry without trailing comma.
@@ -1001,7 +1056,7 @@ macro_rules! any_internal {
     // Any Serialize type: numbers, strings, struct literals, variables etc.
     // Must be below every other rule.
     ($other:expr) => {
-        ($other).into()
+        $crate::any::Any::from($other)
     };
 }
 
@@ -1027,9 +1082,9 @@ macro_rules! any_expect_expr_comma {
 
 #[cfg(test)]
 mod test {
-    use crate::any::Any;
-    use crate::encoding::read::Cursor;
     use crate::Number;
+    use crate::any::Any;
+    use crate::lib0::Cursor;
 
     #[test]
     fn decode_map_rejects_length_amplification() {
@@ -1081,5 +1136,23 @@ mod test {
         assert_eq!(hex(Number::Float(f64::NAN)), "7b7ff8000000000000");
         assert_eq!(hex(Number::Float(f64::INFINITY)), "7c7f800000");
         assert_eq!(hex(Number::Float(f64::NEG_INFINITY)), "7cff800000");
+    }
+
+    #[test]
+    fn any_macro_strings_are_never_allocating() {
+        let a = any!({
+            "short": 1, // inlined
+            "a-very-long-field-name": 2 // static string, never allocates
+        });
+        let Any::Map(entries) = a else { unreachable!() };
+        for (k, _) in entries.iter() {
+            assert!(!k.is_heap()); // none of them are heap alloc
+        }
+    }
+
+    #[test]
+    fn str_macro_is_never_allocating() {
+        assert!(crate::str!("short").is_inline());
+        assert!(crate::str!("a-very-long-string-value").is_static());
     }
 }

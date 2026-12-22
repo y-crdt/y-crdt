@@ -8,6 +8,10 @@ pkg
 cmake-build-debug/
 tests-ffi/lib
 ywasm/pkg
+ywasm/js/wasm
+ywasm/js/types
+ywasm/js/README.md
+ywasm/js/LICENSE
 node_modules/
 dist/
 large-test-dataset.bin

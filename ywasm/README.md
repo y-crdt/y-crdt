@@ -1,36 +1,58 @@
 # Ywasm
 
-This project is a wrapper around [Yrs](../yrs/README.md) and targets Web Assembly bindings.
-
-It's a library used on collaborative document editing using Conflict-free Replicated Data Types.
-This enables to provide a shared document editing experience on a client devices without explicit requirement for hosting a single server - CRDTs can resolve potential update conflicts on their own with no central authority - as well as provide first-class offline editing capabilities, where document replicas are modified without having connection to each other, and then synchronize automatically once such connection is enabled.
-
-## [Documentation](https://docs.rs/ywasm/)
+WebAssembly bindings of [Yrs](../yrs/README.md) - a Rust port of the [Yjs](https://github.com/yjs/yjs)
+CRDT - exposing the Yjs v14 API (`Doc`, `Node`, `UndoManager`, update encoding...).
+Documents created by ywasm and Yjs v14 can exchange updates.
 
 ## Example
 
 ```js
-import * as Y from 'ywasm';
+import * as Y from 'ywasm'
 
-const doc = new Y.YDoc()
-const text = doc.getText('name')
+const doc = new Y.Doc()
+const text = doc.get('text')
+
+text.observe(event => console.log('changed:', event.delta))
 
 // append text to our collaborative document
 text.insert(0, 'hello world', { bold: true })
 
-// simulate update with remote peer
-const remoteDoc = new Y.YDoc()
-const remoteText = remoteDoc.getText('name')
+// nodes are text, arrays, maps and XML elements at once
+const p = new Y.Node('p')
+p.setAttr('class', 'title')
+p.insert(0, 'paragraph')
+doc.get('content').push([p, 42])
 
-// in order to exchange data with other documents
-// we first need to create a state vector
+// group changes into a single transaction
+doc.transact(() => {
+  text.delete(0, 6)
+  text.applyDelta({ children: [{ type: 'retain', retain: 5 }, { type: 'insert', insert: '!' }] })
+}, 'my-origin')
+
+// simulate update with remote peer
+const remoteDoc = new Y.Doc()
+// state vector describes what the remote document already has
 const remoteSV = Y.encodeStateVector(remoteDoc)
-// now compute a differential update based on remote document's state vector
+// differential update with changes missing on the remote side
 const update = Y.encodeStateAsUpdate(doc, remoteSV)
-// both update and state vector are serializable, we can pass them over the wire
-// now apply update to a remote document
 Y.applyUpdate(remoteDoc, update)
 
-const str = remoteText.toString()
-console.log(str)
+console.log(remoteDoc.get('text').toString()) // world!
+console.log(remoteDoc.get('content').toString()) // <p class="title">paragraph</p>42
+
+// undo/redo local changes of the `text`
+const undoManager = new Y.UndoManager(text)
+text.insert(0, '>')
+undoManager.undo()
 ```
+
+## Building
+
+```sh
+cd js
+npm install
+npm run build # wasm-pack build into js/wasm
+npm run types # TypeScript declarations into js/types
+```
+
+The npm package is the `js` directory. Tests live in [tests-wasm](../tests-wasm).

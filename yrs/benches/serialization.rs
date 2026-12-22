@@ -1,12 +1,11 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion, SamplingMode};
-use yrs::encoding::read::{Cursor, Read};
-use yrs::encoding::write::Write;
-use yrs::Any;
+use criterion::{Criterion, SamplingMode, black_box, criterion_group, criterion_main};
+use yrs::lib0::{Cursor, Read, Write};
+use yrs::{Any, any};
 
 const BENCHMARK_SIZE: u32 = 100000;
 
 fn bench_encoding(c: &mut Criterion) {
-    let mut encoding_group = c.benchmark_group("encoding");
+    let mut encoding_group = c.benchmark_group("lib0");
     encoding_group.sampling_mode(SamplingMode::Flat);
 
     encoding_group.bench_function("var_int (64 bit)", |b| {
@@ -83,45 +82,39 @@ fn bench_encoding(c: &mut Criterion) {
 fn bench_serialization(c: &mut Criterion) {
     use std::collections::HashMap;
 
-    let any = Any::from(HashMap::from([
-        ("bool".into(), Any::from(true)),
-        ("int".into(), Any::from(1)),
-        ("negativeInt".into(), Any::from(-1)),
-        ("maxInt".into(), Any::from(i64::MAX)),
-        ("minInt".into(), Any::from(i64::MIN)),
-        ("realNumber".into(), Any::from(-123.2387f64)),
-        ("maxNumber".into(), Any::from(f64::MIN)),
-        ("minNumber".into(), Any::from(f64::MAX)),
-        ("null".into(), Any::Null),
-        (
-            "map".into(),
-            Any::from(HashMap::from([
-                ("bool".into(), Any::from(true)),
-                ("int".into(), Any::from(1)),
-                ("negativeInt".into(), Any::from(-1)),
-                ("maxInt".into(), Any::from(i64::MAX)),
-                ("minInt".into(), Any::from(i64::MIN)),
-                ("realNumber".into(), Any::from(-123.2387f64)),
-                ("maxNumber".into(), Any::from(f64::MIN)),
-                ("minNumber".into(), Any::from(f64::MAX)),
-                ("null".into(), Any::Null),
-            ])),
-        ),
-        (
-            "key6".into(),
-            Any::from(vec![
-                Any::from(true),
-                Any::from(1),
-                Any::from(-1),
-                Any::from(i64::MAX),
-                Any::from(i64::MIN),
-                Any::from(-123.2387f64),
-                Any::from(f64::MIN),
-                Any::from(f64::MAX),
-                Any::Null,
-            ]),
-        ),
-    ]));
+    let any = any!({
+        "bool": true,
+        "int": 1,
+        "negativeInt": -1,
+        "maxInt": i64::MAX,
+        "minInt": i64::MIN,
+        "realNumber": -123.2387f64,
+        "maxNumber": f64::MIN,
+        "minNumber": f64::MAX,
+        "null": Any::Null,
+        "map": {
+            "bool": true,
+            "int": 1,
+            "negativeInt": -1,
+            "maxInt": i64::MAX,
+            "minInt": i64::MIN,
+            "realNumber": -123.2387f64,
+            "maxNumber": f64::MIN,
+            "minNumber": f64::MAX,
+            "null": Any::Null,
+        },
+        "key6": [
+            true,
+            1,
+            -1,
+            i64::MAX,
+            i64::MIN,
+            -123.2387f64,
+            f64::MIN,
+            f64::MAX,
+            Any::Null,
+        ]
+    });
 
     let any_json = serde_json::to_string(&any).unwrap();
 

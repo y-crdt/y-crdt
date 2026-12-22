@@ -1,13 +1,10 @@
 use crate::block::{BlockRange, ClientID, ID};
 use crate::block_store::BlockStore;
-use crate::encoding::read::Error;
-use crate::ids::{BlockSliceIter, IdMapInner, IdRanges};
+use crate::ids::{BlockSliceIter, IdMapInner, IdRanges, RangesSlice};
 use crate::iter::TxnIterator;
+use crate::lib0::{Decode, Decoder, Encode, Encoder};
 use crate::slice::BlockSlice;
-use crate::store::Store;
-use crate::updates::decoder::{Decode, Decoder};
-use crate::updates::encoder::{Encode, Encoder};
-use crate::ReadTxn;
+use crate::{Doc, DocHandle, StateVector, Transaction};
 use serde::de::{SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use smallvec::SmallVec;
@@ -24,7 +21,7 @@ impl Encode for Range<u32> {
 }
 
 impl Decode for Range<u32> {
-    fn decode<D: Decoder>(decoder: &mut D) -> Result<Self, Error> {
+    fn decode<D: Decoder>(decoder: &mut D) -> Result<Self, crate::lib0::Error> {
         let clock = decoder.read_ds_clock()?;
         let len = decoder.read_ds_len()?;
         Ok(clock..(clock + len))
@@ -49,6 +46,23 @@ impl IdRanges<()> {
             }
         }
         true
+    }
+
+    /// Check if current [IdRange] shares at least one element with `other`.
+    pub fn overlaps(&self, other: &Self) -> bool {
+        let (a, b) = (self.as_slice(), other.as_slice());
+        let (mut i, mut j) = (0, 0);
+        while i < a.len() && j < b.len() {
+            let (x, y) = (&a[i].0, &b[j].0);
+            if x.end <= y.start {
+                i += 1;
+            } else if y.end <= x.start {
+                j += 1;
+            } else {
+                return true;
+            }
+        }
+        false
     }
 
     fn is_range_covered(range: &Range<u32>, other: &Self) -> bool {
@@ -86,7 +100,7 @@ impl Encode for IdRanges<()> {
 }
 
 impl Decode for IdRanges<()> {
-    fn decode<D: Decoder>(decoder: &mut D) -> Result<Self, Error> {
+    fn decode<D: Decoder>(decoder: &mut D) -> Result<Self, crate::lib0::Error> {
         let len: u32 = decoder.read_var()?;
         // Do NOT pre-allocate `len` entries up front: `len` is attacker-controlled (a few bytes
         // can declare a huge count), so `SmallVec::with_capacity(len)` is an allocation bomb that
@@ -219,9 +233,19 @@ impl<'a> DoubleEndedIterator for RangesIter<'a> {
 
 impl<'a> ExactSizeIterator for RangesIter<'a> {}
 
+impl From<StateVector> for IdSet {
+    fn from(value: StateVector) -> Self {
+        let mut set = IdSet::new();
+        for (&client, &clock) in value.iter() {
+            set.insert(ID::new(client, 0), clock);
+        }
+        set
+    }
+}
+
 impl IdSet {
-    pub fn new() -> Self {
-        Self::default()
+    pub const fn new() -> Self {
+        Self(IdMapInner::new())
     }
 
     pub fn from_iter<I1, I2>(iter: I1) -> Self
@@ -324,6 +348,20 @@ impl IdSet {
         Self(self.0.intersect(&other.0))
     }
 
+    /// Checks if any id is contained in both this set and `other`.
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.0
+            .iter()
+            .any(|(client, ranges)| other.0.get(client).is_some_and(|o| ranges.overlaps(o)))
+    }
+
+    /// Checks if all ids of this set are contained in `other`.
+    pub fn subset_of(&self, other: &Self) -> bool {
+        self.0.iter().all(|(client, ranges)| {
+            ranges.is_empty() || other.0.get(client).is_some_and(|o| ranges.subset_of(o))
+        })
+    }
+
     /// Remove a given range of elements from the current [IdSet]. If the client's [IdRange]
     /// becomes empty as a result, the client entry is dropped from the set entirely.
     pub fn remove_range(&mut self, range: &BlockRange) {
@@ -339,12 +377,70 @@ impl IdSet {
     pub fn get(&self, client_id: &ClientID) -> Option<&IdRange> {
         self.0.get(client_id)
     }
+
+    /// Checks if any id within `range` is contained in this set.
+    pub fn intersects(&self, range: &BlockRange) -> bool {
+        match self.0.get(&range.client) {
+            Some(ranges) => match ranges.find_start(range.clock) {
+                Some(i) => ranges.as_slice()[i].0.start < range.clock + range.len,
+                None => false,
+            },
+            None => false,
+        }
+    }
+
+    /// Checks if all ids within `range` are contained in this set.
+    pub fn contains_range(&self, range: &BlockRange) -> bool {
+        match self.0.get(&range.client) {
+            Some(ranges) => match ranges.find_start(range.clock) {
+                Some(i) => {
+                    let r = &ranges.as_slice()[i].0;
+                    r.start <= range.clock && range.clock + range.len <= r.end
+                }
+                None => false,
+            },
+            None => false,
+        }
+    }
+
+    /// Number of ids within `range` contained in this set.
+    pub fn covered_len(&self, range: &BlockRange) -> u32 {
+        let mut covered = 0;
+        for (range, exists) in self.slice(range) {
+            if exists {
+                covered += range.end - range.start;
+            }
+        }
+        covered
+    }
+
+    /// Splits `range` into consecutive ranges.
+    pub fn slice(&self, range: &BlockRange) -> Slices<'_> {
+        let ranges = self.0.get(&range.client);
+        Slices(RangesSlice::new(ranges, range.clock, range.len))
+    }
+
+    pub(crate) fn from_store(store: &BlockStore) -> Self {
+        let mut set = IdSet::new();
+        for (&client, blocks) in store.iter() {
+            let mut inserts = IdRange::with_capacity(blocks.len());
+            for block in blocks.iter() {
+                let (start, end) = block.as_ref().clock_range();
+                inserts.insert(start..(end + 1));
+            }
+            if !inserts.is_empty() {
+                set.0.clients_mut().insert(client, inserts);
+            }
+        }
+        set
+    }
 }
 
 impl Encode for IdSet {
     fn encode<E: Encoder>(&self, encoder: &mut E) {
         encoder.write_var(self.0.len() as u32);
-        for (&client_id, block) in self.0.iter() {
+        // highest client first, like yjs `writeIdSet`
+        for (&client_id, block) in self.0.clients().iter().rev() {
             encoder.reset_ds_cur_val();
             encoder.write_var(client_id.get());
             block.encode(encoder);
@@ -353,7 +449,7 @@ impl Encode for IdSet {
 }
 
 impl Decode for IdSet {
-    fn decode<D: Decoder>(decoder: &mut D) -> Result<Self, Error> {
+    fn decode<D: Decoder>(decoder: &mut D) -> Result<Self, crate::lib0::Error> {
         let mut set = Self::new();
         let client_len: u32 = decoder.read_var()?;
         let mut i = 0;
@@ -441,19 +537,31 @@ impl std::fmt::Display for IdSet {
     }
 }
 
+pub struct Slices<'a>(RangesSlice<'a, ()>);
+
+impl<'a> Iterator for Slices<'a> {
+    type Item = (Range<u32>, bool);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let (range, value) = self.0.next()?;
+        Some((range, value.is_some()))
+    }
+}
+
 /// An extension over [IdSet] that defines methods specific to work with block store deletions.
 pub(crate) trait DeleteSet {
     /// Creates a [IdSet] by reading all deleted blocks and including their clock ranges into
     /// the delete set itself.
-    fn from_store(store: &BlockStore) -> Self;
+    fn tombstones_from(store: &BlockStore) -> Self;
 
-    fn try_squash_with(&mut self, store: &mut Store);
+    fn try_squash_with(&mut self, store: &mut Doc);
 
     fn blocks(&self) -> Blocks<'_>;
 }
 
 impl DeleteSet for IdSet {
-    fn from_store(store: &BlockStore) -> Self {
+    fn tombstones_from(store: &BlockStore) -> Self {
         let mut set = IdSet::new();
         for (&client, blocks) in store.iter() {
             let mut deletes = IdRange::with_capacity(blocks.len());
@@ -472,7 +580,7 @@ impl DeleteSet for IdSet {
         set
     }
 
-    fn try_squash_with(&mut self, store: &mut Store) {
+    fn try_squash_with(&mut self, store: &mut Doc) {
         // try to merge deleted / gc'd items
         for (&client, range) in self.0.iter() {
             let blocks = store.blocks.get_client_blocks_mut(client);
@@ -524,15 +632,12 @@ impl<'ds> Blocks<'ds> {
     }
 }
 
-impl<'ds> TxnIterator for Blocks<'ds> {
-    type Item = BlockSlice;
-
-    fn next<T: ReadTxn>(&mut self, txn: &T) -> Option<Self::Item> {
+impl<'ds> Blocks<'ds> {
+    /// Like [TxnIterator::next], over a block `store` directly.
+    pub(crate) fn next_in(&mut self, store: &BlockStore) -> Option<BlockSlice> {
         if let Some(r) = self.current_range.clone() {
             let mut block = if let Some(idx) = self.current_index.as_mut() {
-                if let Some(block) = txn
-                    .store()
-                    .blocks
+                if let Some(block) = store
                     .get_client(&self.current_client_id?)
                     .unwrap()
                     .get(*idx)
@@ -542,15 +647,11 @@ impl<'ds> TxnIterator for Blocks<'ds> {
                 } else {
                     self.current_range = None;
                     self.current_index = None;
-                    return self.next(txn);
+                    return self.next_in(store);
                 }
             } else {
                 // first block for a particular client
-                let list = txn
-                    .store()
-                    .blocks
-                    .get_client(&self.current_client_id?)
-                    .unwrap();
+                let list = store.get_client(&self.current_client_id?).unwrap();
                 if let Some(idx) = list.find_index(r.start) {
                     let mut block = list[idx].as_slice();
                     let clock = block.clock_start();
@@ -564,7 +665,7 @@ impl<'ds> TxnIterator for Blocks<'ds> {
                 } else {
                     self.current_range = None;
                     self.current_index = None;
-                    return self.next(txn);
+                    return self.next_in(store);
                 }
             };
 
@@ -575,7 +676,7 @@ impl<'ds> TxnIterator for Blocks<'ds> {
                 // move to the next range
                 self.current_range = None;
                 self.current_index = None;
-                return self.next(txn);
+                return self.next_in(store);
             } else if clock < r.end && clock + block_len > r.end {
                 // we need to cut the last block
                 block.trim_end(clock + block_len - r.end);
@@ -611,8 +712,17 @@ impl<'ds> TxnIterator for Blocks<'ds> {
                 }
                 Some((r, _)) => Some(r.clone()),
             };
-            return self.next(txn);
+            return self.next_in(store);
         }
+    }
+}
+
+impl<'ds> TxnIterator for Blocks<'ds> {
+    type Item = BlockSlice;
+
+    #[inline]
+    fn next<D: DocHandle>(&mut self, txn: &Transaction<D>) -> Option<Self::Item> {
+        self.next_in(&txn.doc().blocks)
     }
 }
 
@@ -622,11 +732,10 @@ pub(crate) mod test {
     use crate::id_set::{DeleteSet, IdRange, IdSet};
     use crate::ids::IdRanges;
     use crate::iter::TxnIterator;
+    use crate::lib0::{Decode, DecoderV1, Encode, Encoder, EncoderV1};
     use crate::slice::BlockSlice;
     use crate::test_utils::exchange_updates;
-    use crate::updates::decoder::{Decode, DecoderV1};
-    use crate::updates::encoder::{Encode, Encoder, EncoderV1};
-    use crate::{Doc, Options, ReadTxn, Text, Transact, ID};
+    use crate::{Doc, ID, Options};
     use std::collections::HashSet;
     use std::fmt::Debug;
 
@@ -889,6 +998,38 @@ pub(crate) mod test {
     }
 
     #[test]
+    fn id_range_overlaps() {
+        assert!(id_range([1..3]).overlaps(&id_range([2..4])));
+        assert!(id_range([1..2, 5..8]).overlaps(&id_range([0..1, 3..4, 7..9])));
+        assert!(id_range([0..10]).overlaps(&id_range([4..5])));
+
+        assert!(!id_range([1..2]).overlaps(&id_range([2..3])));
+        assert!(!id_range([1..2, 5..6]).overlaps(&id_range([0..1, 2..5, 6..9])));
+        assert!(!id_range([1..2]).overlaps(&IdRange::default()));
+    }
+
+    #[test]
+    fn id_set_overlaps() {
+        let (a, b) = (ClientID::new(1), ClientID::new(2));
+        let set = IdSet::from_iter([(a, [0..3, 5..8])]);
+        assert!(set.overlaps(&IdSet::from_iter([(a, [7..9]), (b, [0..1])])));
+        assert!(!set.overlaps(&IdSet::from_iter([(a, [3..5]), (b, [0..8])])));
+        assert!(!set.overlaps(&IdSet::new()));
+        assert!(!IdSet::new().overlaps(&set));
+    }
+
+    #[test]
+    fn id_set_subset_of() {
+        let (a, b) = (ClientID::new(1), ClientID::new(2));
+        let set = IdSet::from_iter([(a, [0..3, 5..8]), (b, [0..2, 4..6])]);
+        assert!(set.subset_of(&set));
+        assert!(IdSet::from_iter([(a, [1..2, 5..8])]).subset_of(&set));
+        assert!(IdSet::new().subset_of(&set));
+        assert!(!IdSet::from_iter([(a, [2..4])]).subset_of(&set));
+        assert!(!set.subset_of(&IdSet::from_iter([(a, [0..8])])));
+    }
+
+    #[test]
     fn id_range_exclude() {
         let mut a = id_range([0..4]);
         a.exclude(&id_range([0..2]));
@@ -1043,30 +1184,37 @@ pub(crate) mod test {
         let mut o = Options::default();
         o.client_id = ClientID::new(1);
         o.skip_gc = true;
-        let d1 = Doc::with_options(o.clone());
-        let t1 = d1.get_or_insert_text("test");
+        let mut d1 = Doc::with_options(o.clone());
 
         o.client_id = ClientID::new(2);
-        let d2 = Doc::with_options(o);
-        let t2 = d2.get_or_insert_text("test");
+        let mut d2 = Doc::with_options(o);
 
-        t1.insert(&mut d1.transact_mut(), 0, "aaaaa");
-        t1.insert(&mut d1.transact_mut(), 0, "bbb");
+        d1.transact_mut()
+            .node_mut("test")
+            .unwrap()
+            .insert_text(0, "aaaaa");
+        d1.transact_mut()
+            .node_mut("test")
+            .unwrap()
+            .insert_text(0, "bbb");
 
-        exchange_updates(&[&d1, &d2]);
+        exchange_updates(&mut [&mut d1, &mut d2]);
 
-        t2.insert(&mut d2.transact_mut(), 4, "cccc");
+        d2.transact_mut()
+            .node_mut("test")
+            .unwrap()
+            .insert_text(4, "cccc");
 
-        exchange_updates(&[&d1, &d2]);
+        exchange_updates(&mut [&mut d1, &mut d2]);
 
         // t1: 'bbbaccccaaaa'
-        t1.remove_range(&mut d1.transact_mut(), 2, 2); // => 'bbccccaaaa'
-        t1.remove_range(&mut d1.transact_mut(), 3, 1); // => 'bbcccaaaa'
-        t1.remove_range(&mut d1.transact_mut(), 3, 1); // => 'bbccaaaa'
-        t1.remove_range(&mut d1.transact_mut(), 7, 1); // => 'bbccaaa'
+        d1.transact_mut().node_mut("test").unwrap().remove(2, 2); // => 'bbccccaaaa'
+        d1.transact_mut().node_mut("test").unwrap().remove(3, 1); // => 'bbcccaaaa'
+        d1.transact_mut().node_mut("test").unwrap().remove(3, 1); // => 'bbccaaaa'
+        d1.transact_mut().node_mut("test").unwrap().remove(7, 1); // => 'bbccaaa'
 
         let blocks = {
-            let mut txn = d1.transact_mut();
+            let txn = d1.transact_mut();
             let s = txn.snapshot();
 
             let mut blocks = HashSet::new();
@@ -1074,7 +1222,7 @@ pub(crate) mod test {
             let mut i = 0;
             let mut deleted = s.delete_set.blocks();
             while let Some(BlockSlice::Item(b)) = deleted.next(&txn) {
-                let item = txn.store.materialize(b);
+                let item = txn.doc.materialize(b);
                 if let ItemContent::String(str) = &item.content {
                     let t = (
                         item.is_deleted(),
@@ -1105,9 +1253,12 @@ pub(crate) mod test {
     #[test]
     fn deleted_blocks2() {
         let mut ds = IdSet::new();
-        let doc = Doc::with_client_id(1);
-        let txt = doc.get_or_insert_text("test");
-        txt.push(&mut doc.transact_mut(), "testab");
+        let mut doc = Doc::with_client_id(1);
+        doc.transact_mut()
+            .node_mut("test")
+            .unwrap()
+            .push_text("testab");
+
         ds.insert(ID::new(ClientID::new(1), 5), 1);
         let txn = doc.transact_mut();
         let mut i = ds.blocks();
@@ -1117,5 +1268,43 @@ pub(crate) mod test {
         assert_eq!(start, 5);
         assert_eq!(end, 5);
         assert!(i.next(&txn).is_none());
+    }
+
+    #[test]
+    fn repeat_random_covers_and_covered_length() {
+        const CLIENTS: u64 = 4;
+        const CLOCK_RANGE: u32 = 100;
+        let mut ids = IdSet::new();
+        for _ in 0..(CLIENTS as u32 * CLOCK_RANGE / 5) {
+            let client = ClientID::new(fastrand::u64(0..CLIENTS - 1));
+            let clock = fastrand::u32(0..CLOCK_RANGE);
+            ids.insert(
+                ID::new(client, clock),
+                fastrand::u32(0..(CLOCK_RANGE - clock)),
+            );
+        }
+        for _ in 0..300 {
+            let client = ClientID::new(fastrand::u64(0..CLIENTS - 1));
+            let clock = fastrand::u32(0..CLOCK_RANGE);
+            let len = fastrand::u32(1..(CLOCK_RANGE - clock + 5));
+            let covered = (clock..clock + len)
+                .filter(|&c| ids.contains(&ID::new(client, c)))
+                .count() as u32;
+            let range = BlockRange::new(ID::new(client, clock), len);
+            assert_eq!(ids.contains_range(&range), covered == len);
+            assert_eq!(ids.intersects(&range), covered > 0);
+            assert_eq!(ids.covered_len(&range), covered);
+        }
+    }
+
+    #[test]
+    fn slice_marks_gaps() {
+        let client = ClientID::new(1);
+        let ids = IdSet::from_iter([(client, [2..4, 6..8])]);
+        let slice: Vec<_> = ids.slice(&BlockRange::new(ID::new(client, 1), 6)).collect();
+        assert_eq!(
+            slice,
+            vec![(1..2, false), (2..4, true), (4..6, false), (6..7, true)]
+        );
     }
 }

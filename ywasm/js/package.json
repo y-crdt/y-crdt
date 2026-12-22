@@ -1,0 +1,46 @@
+{
+  "name": "ywasm",
+  "version": "0.30.0",
+  "description": "Implementation of the Yjs CRDT based of Yrs and WebAssembly",
+  "type": "module",
+  "main": "./index.js",
+  "types": "./types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./types/index.d.ts",
+      "default": "./index.js"
+    }
+  },
+  "files": [
+    "*.js",
+    "wasm/ywasm.js",
+    "wasm/ywasm_bg.wasm",
+    "wasm/package.json",
+    "types/",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "wasm-pack build .. --target nodejs --profile release-wasm --no-pack --no-typescript --out-dir js/wasm && node scripts/postbuild.js",
+    "types": "tsc -p tsconfig.json"
+  },
+  "keywords": [
+    "crdt",
+    "wasm",
+    "yrs",
+    "yjs"
+  ],
+  "contributors": [
+    "Kevin Jahns <kevin.jahns@protonmail.com>",
+    "Bartosz Sypytkowski <b.sypytkowski@gmail.com>"
+  ],
+  "license": "MIT",
+  "homepage": "https://github.com/y-crdt/y-crdt/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/y-crdt/y-crdt.git"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3"
+  }
+}
