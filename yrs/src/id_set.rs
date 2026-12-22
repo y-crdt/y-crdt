@@ -117,7 +117,7 @@ impl Decode for IdRanges<()> {
         for _ in 0..len {
             ranges.push((Range::decode(decoder)?, ()));
         }
-        Ok(IdRanges::from_raw(ranges))
+        Ok(IdRanges::from_unordered(ranges))
     }
 }
 

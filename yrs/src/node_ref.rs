@@ -579,7 +579,8 @@ fn apply_ops<F: DeltaFormatter>(
                 len, format: None, ..
             } => {
                 let n = cursor.forward(len);
-                assert_eq!(n, len)
+                // a position inside of a character is rounded up past it
+                assert!(n >= len, "retain exceeds the length of the node");
             }
             Op::Retain {
                 len,

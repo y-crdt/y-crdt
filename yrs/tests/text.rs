@@ -26,6 +26,17 @@ fn insert_empty_string() {
 }
 
 #[test]
+fn insert_inside_of_character_is_rounded_up() {
+    let mut doc = Doc::new(); // offsets are counted in UTF-8 bytes
+    let mut txn = doc.transact_mut();
+    let mut txt = txn.node_mut("test").unwrap();
+    txt.push_text("a😀b");
+
+    txt.insert_text(3, "x");
+    assert_eq!(txt.to_string(), "a😀xb");
+}
+
+#[test]
 fn append_single_character_blocks() {
     let mut doc = Doc::new();
     let mut txn = doc.transact_mut();

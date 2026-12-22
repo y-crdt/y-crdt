@@ -93,6 +93,33 @@ fn snapshot_with_unknown_client_in_delete_set() {
 }
 
 #[test]
+fn delete_set_with_unordered_ranges_is_normalized() {
+    // client 1: [5..9), [1..3), empty [4..4), [2..6)
+    let input = [1, 1, 4, 5, 4, 1, 2, 4, 0, 2, 4];
+    let ids = IdSet::decode_v1(&input).unwrap();
+    assert_eq!(ids, IdSet::from_iter([(ClientID::new(1), [1..9])]));
+}
+
+#[test]
+fn snapshot_with_unordered_delete_set_is_rendered() {
+    let mut doc = Doc::with_options(Options {
+        client_id: ClientID::new(1),
+        skip_gc: true,
+        ..Options::default()
+    });
+    let mut txn = doc.transact_mut();
+    let mut array = txn.node_mut("array").unwrap();
+    array.insert_range(0, 0..10);
+    // delete set: { 1: [6..8), [1..3) }, state vector: { 1: 10 }
+    let snapshot = Snapshot::decode_v1(&[1, 1, 2, 6, 2, 1, 2, 1, 1, 10]).unwrap();
+    let delta = array
+        .formatted(&SnapshotFormatter::single(snapshot))
+        .delta(&DeltaOptions::default());
+    let expected = [0, 3, 4, 5, 8, 9].map(Out::from);
+    assert_eq!(delta, Delta::out().insert_range(expected));
+}
+
+#[test]
 fn block_next_to_gc_is_garbage_collected() {
     let mut doc = Doc::with_client_id(1);
     doc.transact_mut().node_mut("arr").unwrap().insert(0, 1);
