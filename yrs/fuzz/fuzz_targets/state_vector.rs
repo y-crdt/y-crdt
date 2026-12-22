@@ -3,8 +3,8 @@
 //! document diffs based on them.
 
 use libfuzzer_sys::fuzz_target;
-use yrs::updates::decoder::Decode;
-use yrs::{IdSet, ReadTxn, StateVector, Transact};
+use yrs::lib0::Decode;
+use yrs::{IdSet, StateVector};
 
 fuzz_target!(|data: &[u8]| {
     let _ = IdSet::decode_v1(data);

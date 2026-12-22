@@ -5,15 +5,12 @@
 //! or sanitizer report is a bug: malformed input should only ever result in errors.
 
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
-use yrs::types::text::{Diff, YChange};
-use yrs::types::{Attrs, ToJson};
-use yrs::updates::decoder::Decode;
-use yrs::updates::encoder::Encode;
+use std::sync::OnceLock;
+use yrs::lib0::{Decode, Encode};
+use yrs::node::Attrs;
 use yrs::{
-    Any, Array, ArrayPrelim, ClientID, Doc, GetString, Map, MapPrelim, Options, Out, Quotable,
-    ReadTxn, StateVector, Text, TextPrelim, Transact, Update, Xml, XmlElementPrelim, XmlFragment,
-    XmlTextPrelim,
+    Any, ClientID, Delta, DeltaOptions, Doc, In, NodeID, Options, Out, StateVector, Str,
+    TransactionMut, Update,
 };
 
 /// Names of root-level collections used by seed documents and local edits.
@@ -34,131 +31,115 @@ pub fn doc_with_client(client_id: u64, skip_gc: bool) -> Doc {
 /// Returns the final document together with incremental updates (v1 and v2) produced
 /// by every transaction.
 pub fn seed_doc(skip_gc: bool) -> (Doc, Vec<Vec<u8>>, Vec<Vec<u8>>) {
-    let doc = doc_with_client(1, skip_gc);
-    let text = doc.get_or_insert_text(TEXT);
-    let array = doc.get_or_insert_array(ARRAY);
-    let map = doc.get_or_insert_map(MAP);
-    let xml = doc.get_or_insert_xml_fragment(XML);
+    let mut doc = doc_with_client(1, skip_gc);
     let mut v1 = Vec::new();
     let mut v2 = Vec::new();
-    let mut commit = |txn: yrs::TransactionMut| {
+    let mut commit = |txn: TransactionMut| {
         v1.push(txn.encode_update_v1());
         v2.push(txn.encode_update_v2());
     };
 
     let mut txn = doc.transact_mut();
-    text.insert(&mut txn, 0, "hello 😀 world ąę");
-    let bold: Attrs = HashMap::from([(Arc::from("bold"), Any::Bool(true))]);
-    text.format(&mut txn, 0, 5, bold);
+    let mut text = txn.node_mut(TEXT).unwrap();
+    text.insert_text(0, "hello 😀 world ąę");
+    text.format(0, 5, &Attrs::from([(Str::from("bold"), Any::Bool(true))]));
     commit(txn);
 
     let mut txn = doc.transact_mut();
-    text.insert_embed(
-        &mut txn,
+    let mut text = txn.node_mut(TEXT).unwrap();
+    text.insert(
         3,
-        Any::from(HashMap::from([("img".to_string(), Any::from("x"))])),
+        Any::from(HashMap::from([(Str::from("img"), Any::from("x"))])),
     );
-    text.remove_range(&mut txn, 1, 2);
+    text.remove(1, 2);
     commit(txn);
 
     let mut txn = doc.transact_mut();
-    map.insert(&mut txn, "k1", 1);
-    map.insert(&mut txn, "k2", "v");
-    map.insert(&mut txn, "k3", vec![1u8, 2, 3]);
-    let nested = map.insert(&mut txn, "nested", MapPrelim::from([("a", 1)]));
-    nested.insert(&mut txn, "b", Any::Null);
-    map.insert(&mut txn, "sub", Doc::new());
+    let mut map = txn.node_mut(MAP).unwrap();
+    map.insert_attr("k1", 1);
+    map.insert_attr("k2", "v");
+    map.insert_attr("k3", vec![1u8, 2, 3]);
+    let nested = map.insert_attr("nested", Delta::new().insert_attr("a", 1));
+    map.insert_attr("sub", Doc::new());
+    txn.node_mut(node_id(nested))
+        .unwrap()
+        .insert_attr("b", Any::Null);
     commit(txn);
 
     let mut txn = doc.transact_mut();
-    array.insert_range(&mut txn, 0, [1, 2, 3, 4, 5]);
-    array.insert(&mut txn, 2, ArrayPrelim::from([true, false]));
-    array.insert(&mut txn, 1, TextPrelim::new("abc"));
+    let mut array = txn.node_mut(ARRAY).unwrap();
+    array.insert_range(0, [1, 2, 3, 4, 5].map(In::from));
+    array.insert(2, Delta::new().insert(true).insert(false));
+    array.insert(1, Delta::new().insert_text("abc"));
     commit(txn);
 
     let mut txn = doc.transact_mut();
-    array.remove(&mut txn, 3);
-    map.remove(&mut txn, "k1");
-    map.insert(&mut txn, "k2", "overwritten");
+    txn.node_mut(ARRAY).unwrap().remove(3, 1);
+    let mut map = txn.node_mut(MAP).unwrap();
+    map.remove_attr("k1");
+    map.insert_attr("k2", "overwritten");
     commit(txn);
 
     let mut txn = doc.transact_mut();
-    let div = xml.insert(&mut txn, 0, XmlElementPrelim::empty("div"));
-    div.insert_attribute(&mut txn, "class", "x");
-    let inner = div.insert(&mut txn, 0, XmlTextPrelim::new("inner"));
-    inner.insert(&mut txn, 2, "zz");
+    let div = Delta::with_name("div").insert_attr("class", "x");
+    let div = node_id(txn.node_mut(XML).unwrap().insert(0, div));
+    let inner = Delta::new().insert_text("inner");
+    let inner = node_id(txn.node_mut(div).unwrap().insert(0, inner));
+    txn.node_mut(inner).unwrap().insert_text(2, "zz");
     commit(txn);
 
     let mut txn = doc.transact_mut();
-    if let Ok(quote) = text.quote(&txn, 1..4) {
-        array.insert(&mut txn, 0, quote);
-    }
-    if let Ok(quote) = array.quote(&txn, 1..3) {
-        map.insert(&mut txn, "link", quote);
-    }
+    let quote = txn.node(TEXT).unwrap().quote(1..4).unwrap();
+    txn.node_mut(ARRAY).unwrap().insert(0, Delta::link(quote));
+    let quote = txn.node(ARRAY).unwrap().quote(1..3).unwrap();
+    txn.node_mut(MAP)
+        .unwrap()
+        .insert_attr("link", Delta::link(quote));
     commit(txn);
 
     // concurrent edits of another client
-    let other = doc_with_client(2, skip_gc);
-    {
-        let state = doc
-            .transact()
-            .encode_state_as_update_v1(&StateVector::default());
-        let mut txn = other.transact_mut();
-        let _ = txn.apply_update(Update::decode_v1(&state).unwrap());
-    }
-    let text2 = other.get_or_insert_text(TEXT);
-    let array2 = other.get_or_insert_array(ARRAY);
+    let mut other = doc_with_client(2, skip_gc);
+    let state = doc
+        .transact()
+        .encode_state_as_update_v1(&StateVector::default());
+    other
+        .transact_mut()
+        .apply_update(Update::decode_v1(&state).unwrap())
+        .unwrap();
     let mut txn = other.transact_mut();
-    text2.insert(&mut txn, 4, "XYZ");
-    text2.remove_range(&mut txn, 0, 1);
-    array2.insert(&mut txn, 0, "first");
-    v1.push(txn.encode_update_v1());
-    v2.push(txn.encode_update_v2());
-    drop(txn);
-    {
-        let state = other
-            .transact()
-            .encode_state_as_update_v1(&doc.transact().state_vector());
-        let mut txn = doc.transact_mut();
-        let _ = txn.apply_update(Update::decode_v1(&state).unwrap());
-    }
+    let mut text = txn.node_mut(TEXT).unwrap();
+    text.insert_text(4, "XYZ");
+    text.remove(0, 1);
+    txn.node_mut(ARRAY).unwrap().insert(0, "first");
+    commit(txn);
+    let state = other
+        .transact()
+        .encode_state_as_update_v1(&doc.transact().state_vector());
+    doc.transact_mut()
+        .apply_update(Update::decode_v1(&state).unwrap())
+        .unwrap();
 
     (doc, v1, v2)
+}
+
+fn node_id(value: Out) -> NodeID {
+    value.node_id().expect("inserted value should be a node")
 }
 
 /// Reads entire document state and encodes it, touching most of the read paths.
 pub fn exercise(doc: &Doc) {
     let txn = doc.transact();
-    let roots: Vec<_> = txn.root_refs().map(|(_, value)| value).collect();
-    for value in roots {
-        let _ = value.clone().to_string(&txn);
-        match value {
-            Out::YText(text) => {
-                let _ = text.get_string(&txn);
-                let _: Vec<Diff<YChange>> = text.diff(&txn, YChange::identity);
-                let _ = text.len(&txn);
-            }
-            Out::YArray(array) => {
-                let _ = array.to_json(&txn);
-                let _ = array.len(&txn);
-                let _: Vec<_> = array.iter(&txn).collect();
-            }
-            Out::YMap(map) => {
-                let _ = map.to_json(&txn);
-                let _: Vec<_> = map.iter(&txn).collect();
-            }
-            Out::YXmlFragment(xml) => {
-                let _ = xml.get_string(&txn);
-            }
-            Out::YXmlElement(xml) => {
-                let _ = xml.get_string(&txn);
-            }
-            Out::YXmlText(xml) => {
-                let _ = xml.get_string(&txn);
-            }
-            _ => {}
-        }
+    let roots: Vec<_> = txn.root_refs().map(|(name, _)| Str::from(name)).collect();
+    for name in roots {
+        let node = txn.node(name).unwrap();
+        let _ = node.len();
+        let _ = node.to_string();
+        let _ = format!("{:#}", node.format_xml());
+        let _ = node.to_json();
+        let _ = node.iter().count();
+        let _ = node.attrs().count();
+        let _ = node.delta(&DeltaOptions::default());
+        let _ = node.delta(&DeltaOptions::deep());
     }
     let _ = txn.encode_state_as_update_v1(&StateVector::default());
     let _ = txn.encode_state_as_update_v2(&StateVector::default());
@@ -168,25 +149,24 @@ pub fn exercise(doc: &Doc) {
 }
 
 /// Performs local edits at valid positions of root-level collections.
-pub fn local_edits(doc: &Doc) {
-    let text = doc.get_or_insert_text(TEXT);
-    let array = doc.get_or_insert_array(ARRAY);
-    let map = doc.get_or_insert_map(MAP);
-    let xml = doc.get_or_insert_xml_fragment(XML);
+pub fn local_edits(doc: &mut Doc) {
     let mut txn = doc.transact_mut();
-    let len = text.len(&txn);
-    text.insert(&mut txn, len / 2, "Z");
+    let mut text = txn.node_mut(TEXT).unwrap();
+    let len = text.len();
+    text.insert_text(len / 2, "Z");
     if len > 2 {
-        text.remove_range(&mut txn, 0, 1);
+        text.remove(0, 1);
     }
-    let len = array.len(&txn);
-    array.insert(&mut txn, len / 2, 1);
+    let mut array = txn.node_mut(ARRAY).unwrap();
+    let len = array.len();
+    array.insert(len / 2, 1);
     if len > 1 {
-        array.remove(&mut txn, 0);
+        array.remove(0, 1);
     }
-    map.insert(&mut txn, "k2", 5);
-    let len = xml.len(&txn);
-    xml.insert(&mut txn, len / 2, XmlTextPrelim::new("t"));
+    txn.node_mut(MAP).unwrap().insert_attr("k2", 5);
+    let mut xml = txn.node_mut(XML).unwrap();
+    let len = xml.len();
+    xml.insert(len / 2, Delta::new().insert_text("t"));
 }
 
 /// Encoded seed document state, computed once per process.
@@ -223,7 +203,7 @@ pub fn seeds() -> &'static Seeds {
 
 /// Creates a document from a v1-encoded state.
 pub fn load_doc(state_v1: &[u8], skip_gc: bool) -> Doc {
-    let doc = doc_with_client(100, skip_gc);
+    let mut doc = doc_with_client(100, skip_gc);
     {
         let mut txn = doc.transact_mut();
         let _ = txn.apply_update(Update::decode_v1(state_v1).unwrap());
@@ -236,17 +216,17 @@ pub fn load_doc(state_v1: &[u8], skip_gc: bool) -> Doc {
 pub fn apply_update(decode: impl Fn() -> Option<Update>) {
     if let Some(update) = decode() {
         let _ = update.state_vector();
-        let doc = doc_with_client(100, false);
+        let mut doc = doc_with_client(100, false);
         let _ = doc.transact_mut().apply_update(update);
         exercise(&doc);
-        local_edits(&doc);
+        local_edits(&mut doc);
         exercise(&doc);
     }
     if let Some(update) = decode() {
-        let doc = load_doc(&seeds().state_v1, false);
+        let mut doc = load_doc(&seeds().state_v1, false);
         let _ = doc.transact_mut().apply_update(update);
         exercise(&doc);
-        local_edits(&doc);
+        local_edits(&mut doc);
         exercise(&doc);
     }
 }

@@ -21,7 +21,7 @@ rustup toolchain install nightly
 | `update_v2`     | same as above for `Update::decode_v2`                                                                   |
 | `merge_diff`    | `merge_updates_v1/v2`, `diff_updates_v1/v2`, `encode_state_vector_from_update_v1/v2`                    |
 | `state_vector`  | `StateVector` / `IdSet` decoding and computing document diffs from a remote state vector               |
-| `snapshot`      | `Snapshot` decoding, `encode_state_from_snapshot` and `Text::diff_range` with a snapshot               |
+| `snapshot`      | `Snapshot` decoding, `encode_state_from_snapshot` and rendering text with `SnapshotFormatter`         |
 | `sync_protocol` | y-sync `MessageReader` stream (sync steps, updates, awareness, auth) and `AwarenessUpdate`              |
 | `sticky_index`  | `StickyIndex` decoding and resolving it against a document                                             |
 | `any`           | lib0 `Any::decode` and `Any::from_json`                                                                 |

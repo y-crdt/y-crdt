@@ -2,14 +2,14 @@
 name = "yrs-fuzz"
 version = "0.0.0"
 publish = false
-edition = "2021"
+edition = "2024"
 
 [package.metadata]
 cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-yrs = { path = "..", features = ["weak", "sync"] }
+yrs = { path = "..", features = ["weak"] }
 
 # Prevent this from interfering with workspaces
 [workspace]

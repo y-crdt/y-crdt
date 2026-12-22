@@ -2,9 +2,8 @@
 //! Decodes lib0-encoded and JSON-encoded `Any` values.
 
 use libfuzzer_sys::fuzz_target;
-use yrs::encoding::read::Cursor;
-use yrs::updates::decoder::DecoderV1;
 use yrs::Any;
+use yrs::lib0::{Cursor, DecoderV1};
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(any) = Any::decode(&mut DecoderV1::new(Cursor::new(data))) {

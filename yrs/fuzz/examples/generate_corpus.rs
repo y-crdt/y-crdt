@@ -4,11 +4,10 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use yrs::sync::awareness::Awareness;
-use yrs::sync::{Message, SyncMessage};
-use yrs::updates::decoder::Decode;
-use yrs::updates::encoder::Encode;
-use yrs::{Any, Assoc, IndexedSequence, ReadTxn, StateVector, Transact, Update, WriteTxn};
+use yrs::lib0::{Decode, Encode};
+use yrs::sync::awareness::AwarenessMap;
+use yrs::sync::{Awareness, Message, SyncMessage};
+use yrs::{Any, Assoc, ClientID, StateVector, Str, Update};
 
 fn write(target: &str, seeds: &[Vec<u8>]) {
     let dir = Path::new("corpus").join(target);
@@ -76,8 +75,9 @@ fn main() {
     drop(txn);
 
     // y-sync protocol messages
-    let mut awareness = Awareness::new(yrs_fuzz::doc_with_client(7, false));
-    awareness.set_local_state_raw(r##"{"user":{"name":"a","color":"#fff"},"cursor":[1,2]}"##);
+    let mut awareness: AwarenessMap = AwarenessMap::new();
+    let state = Any::from_json(r##"{"user":{"name":"a","color":"#fff"},"cursor":[1,2]}"##).unwrap();
+    awareness.insert_state(ClientID::new(7), state);
     let txn = doc.transact();
     let mut stream = Vec::new();
     stream.extend(Message::Sync(SyncMessage::SyncStep1(txn.state_vector())).encode_v1());
@@ -96,16 +96,16 @@ fn main() {
     drop(txn);
 
     // sticky indexes
-    let mut txn = doc.transact_mut();
-    let text = txn.get_or_insert_text(yrs_fuzz::TEXT);
-    let array = txn.get_or_insert_array(yrs_fuzz::ARRAY);
+    let txn = doc.transact();
+    let text = txn.node(yrs_fuzz::TEXT).unwrap();
+    let array = txn.node(yrs_fuzz::ARRAY).unwrap();
     let mut sticky = Vec::new();
     for (index, assoc) in [(0, Assoc::Before), (3, Assoc::After), (5, Assoc::Before)] {
-        if let Some(index) = text.sticky_index(&txn, index, assoc) {
+        if let Some(index) = text.sticky_index(index, assoc) {
             sticky.push(index.encode_v1());
             sticky.push(index.encode_v2());
         }
-        if let Some(index) = array.sticky_index(&txn, index, assoc) {
+        if let Some(index) = array.sticky_index(index, assoc) {
             sticky.push(index.encode_v1());
         }
     }
@@ -115,7 +115,7 @@ fn main() {
     // Any values
     let value = Any::from(HashMap::from([
         (
-            "a".to_string(),
+            Str::from("a"),
             Any::from(vec![
                 Any::from(1),
                 Any::from("x"),
@@ -123,9 +123,9 @@ fn main() {
                 Any::Undefined,
             ]),
         ),
-        ("b".to_string(), Any::from(i64::MAX)),
-        ("c".to_string(), Any::from(1.5)),
-        ("d".to_string(), Any::from(vec![0u8, 1, 2])),
+        (Str::from("b"), Any::from(i64::MAX)),
+        (Str::from("c"), Any::from(1.5)),
+        (Str::from("d"), Any::from(vec![0u8, 1, 2])),
     ]));
     let mut encoded = Vec::new();
     value.encode(&mut encoded);

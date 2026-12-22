@@ -6,11 +6,10 @@
 //! of the input is split into two payloads.
 
 use libfuzzer_sys::fuzz_target;
-use yrs::updates::decoder::Decode;
-use yrs::updates::encoder::Encode;
+use yrs::lib0::{Decode, Encode};
 use yrs::{
-    diff_updates_v1, diff_updates_v2, encode_state_vector_from_update_v1,
-    encode_state_vector_from_update_v2, merge_updates_v1, merge_updates_v2, StateVector, Update,
+    StateVector, Update, diff_updates_v1, diff_updates_v2, encode_state_vector_from_update_v1,
+    encode_state_vector_from_update_v2, merge_updates_v1, merge_updates_v2,
 };
 
 fuzz_target!(|data: &[u8]| {

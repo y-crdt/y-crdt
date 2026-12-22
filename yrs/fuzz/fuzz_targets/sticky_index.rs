@@ -2,8 +2,8 @@
 //! Decodes sticky indexes (ie. remote cursor positions) and resolves them against a document.
 
 use libfuzzer_sys::fuzz_target;
-use yrs::updates::decoder::Decode;
-use yrs::{StickyIndex, Transact};
+use yrs::StickyIndex;
+use yrs::lib0::Decode;
 
 fuzz_target!(|data: &[u8]| {
     for index in [StickyIndex::decode_v1(data), StickyIndex::decode_v2(data)] {
