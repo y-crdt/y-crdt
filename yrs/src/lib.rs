@@ -664,7 +664,6 @@ mod update;
 mod utils;
 
 pub mod any;
-pub mod atomic;
 pub mod bytes;
 mod cursor;
 mod delta;
