@@ -9,6 +9,7 @@ import * as encoding from './encoding.tests.js'
 import * as snapshot from './snapshot.tests.js'
 import * as relativePositions from './relative-positions.tests.js'
 import * as editingTraces from './editing-traces.tests.js'
+import * as yjsInterop from './yjs-interop.tests.js'
 
 import {runTests} from 'lib0/testing'
 import {isBrowser, isNode} from 'lib0/environment'
@@ -20,7 +21,7 @@ if (isBrowser) {
     log.createVConsole(document.body)
 }
 runTests({
-    map, array, text, xml, doc, node, undo, encoding, snapshot, relativePositions, editingTraces
+    map, array, text, xml, doc, node, undo, encoding, snapshot, relativePositions, editingTraces, yjsInterop
 }).then(success => {
     /* istanbul ignore next */
     if (isNode) {

@@ -1715,6 +1715,34 @@ mod test {
         )
     }
 
+    #[test]
+    fn pending_delete_set_for_unknown_client() {
+        // delete set referring to a client, which has no blocks in the store yet, must be
+        // stashed as pending and applied once the corresponding blocks arrive
+        let mut d0 = Doc::with_client_id(1);
+        let mut updates = Vec::new();
+        for (i, chunk) in ["a", "b", "c"].into_iter().enumerate() {
+            let mut txn = d0.transact_mut();
+            txn.node_mut("text").unwrap().insert_text(i as u32, chunk);
+            updates.push(txn.encode_update_v1());
+        }
+        {
+            let mut txn = d0.transact_mut();
+            txn.node_mut("text").unwrap().remove(0, 1);
+            updates.push(txn.encode_update_v1());
+        }
+
+        let mut d1 = Doc::with_client_id(2);
+        for update in updates.iter().rev() {
+            d1.transact_mut()
+                .apply_update(Update::decode_v1(update).unwrap())
+                .unwrap();
+        }
+        assert_eq!(d1.transact().node("text").unwrap().to_string(), "bc");
+        assert!(d1.pending_update().is_none());
+        assert!(d1.pending_ds().is_none());
+    }
+
     fn decode_update(bin: &[u8]) -> Update {
         Update::decode(&mut DecoderV1::new(Cursor::new(bin))).unwrap()
     }
