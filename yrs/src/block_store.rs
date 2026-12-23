@@ -57,7 +57,10 @@ impl ClientBlockList {
         } else if clock > end {
             None // clock lands past the last block, so no block owns it.
         } else {
-            let mut mid = ((clock / end) * right as u32) as usize;
+            // Guess from the tail. A run of unit-length map items places its
+            // parent exactly this many slots back, even after a long text or
+            // skip. Check the actual range and bisect as usual on a miss.
+            let mut mid = right.saturating_sub(start.saturating_sub(clock) as usize);
             while left <= right {
                 block = unsafe { &*self.inner[mid].get() };
                 (start, end) = block.clock_range();
@@ -502,5 +505,30 @@ impl std::fmt::Display for BlockStore {
             s.field(&k.to_string(), v);
         }
         s.finish()
+    }
+}
+
+#[test]
+fn lookup_covers_dense_and_variable_length_blocks() {
+    let mut list = ClientBlockList::default();
+    let mut expected = Vec::new();
+    for (index, len) in [1, 1, 1, 1, 3, 1, 1, 20, 1, 2, 1, 1, 1, 1, 1, 9, 1]
+        .iter()
+        .copied()
+        .enumerate()
+    {
+        let id = ID::new(ClientID::new(17), expected.len() as u32);
+        let range = BlockRange::new(id, len);
+        list.push(if index % 2 == 0 {
+            Block::GC(range)
+        } else {
+            Block::Skip(range)
+        });
+        expected.extend(std::iter::repeat_n(index, len as usize));
+        for (clock, &i) in expected.iter().enumerate() {
+            assert_eq!(list.find_index(clock as u32), Some(i));
+        }
+        assert_eq!(list.find_index(expected.len() as u32), None);
+        assert_eq!(list.find_index(u32::MAX), None);
     }
 }
