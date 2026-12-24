@@ -15,6 +15,10 @@ pub const F64_MIN_SAFE_INTEGER: f64 = -F64_MAX_SAFE_INTEGER;
 /// so without a limit a small, deeply nested payload could overflow the stack.
 const MAX_DECODE_DEPTH: usize = 512;
 
+/// Maximum nesting depth of arrays and maps used as values of formatting attributes. V1 encoding
+/// stores them as JSON, which has lower limit than [MAX_DECODE_DEPTH] (it's defined by serde_json).
+const MAX_FORMAT_DEPTH: usize = 127;
+
 /// Any is an enum with a potentially associated value that is used to represent JSON values
 /// and supports efficient lib0 of those values.
 #[derive(Debug, Clone, PartialEq)]
@@ -38,6 +42,39 @@ impl Any {
         // we create dedicated cast, so that we can parametrize it in a fluent fashion
         // ie. `any.cast::<u32>().unwrap_or_default()`.
         T::try_from(self)
+    }
+
+    /// Checks that a value about to be inserted into a document can be decoded by other peers.
+    ///
+    /// # Panics
+    ///
+    /// Panics if arrays and maps are nested deeper than [MAX_DECODE_DEPTH].
+    pub(crate) fn assert_content_depth(&self) {
+        assert!(
+            self.fits_depth(MAX_DECODE_DEPTH),
+            "inserted value is nested deeper than {MAX_DECODE_DEPTH} levels"
+        );
+    }
+
+    /// Checks that a value of a formatting attribute can be decoded by other peers.
+    ///
+    /// # Panics
+    ///
+    /// Panics if arrays and maps are nested deeper than [MAX_FORMAT_DEPTH].
+    pub(crate) fn assert_format_depth(&self) {
+        assert!(
+            self.fits_depth(MAX_FORMAT_DEPTH),
+            "formatting attribute is nested deeper than {MAX_FORMAT_DEPTH} levels"
+        );
+    }
+
+    /// Checks if arrays and maps are nested at most `max` levels deep.
+    fn fits_depth(&self, max: usize) -> bool {
+        match self {
+            Any::Array(values) => max > 0 && values.iter().all(|v| v.fits_depth(max - 1)),
+            Any::Map(entries) => max > 0 && entries.values().all(|v| v.fits_depth(max - 1)),
+            _ => true,
+        }
     }
 
     pub fn decode<R: Read>(decoder: &mut R) -> Result<Self, Error> {

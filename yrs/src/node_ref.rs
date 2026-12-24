@@ -381,7 +381,8 @@ where
     ///
     /// # Panics
     ///
-    /// Panics if `index` is greater than the current length of this type's children.
+    /// Panics if `index` is greater than the current length of this type's children, or if arrays
+    /// and maps of an inserted [Any] value are nested deeper than 512 levels.
     pub fn insert<'a>(&mut self, index: u32, value: impl Into<In<'a>>) -> Out {
         let mut cursor = self.seek(index).unwrap();
         let (doc, state) = self.txn.split_mut();
@@ -393,7 +394,8 @@ where
     ///
     /// # Panics
     ///
-    /// Panics if `index` is greater than the current length of this type's children.
+    /// Panics if `index` is greater than the current length of this type's children, or if arrays
+    /// and maps of an inserted [Any] value are nested deeper than 512 levels.
     pub fn insert_range<'a>(
         &mut self,
         index: u32,
@@ -411,11 +413,19 @@ where
     }
 
     /// Inserts a string of text at the given index with formatting attributes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if arrays and maps of an attribute value are nested deeper than 127 levels.
     pub fn insert_text_fmt(&mut self, index: u32, text: &str, attrs: &Attrs) {
         self.apply_delta(Delta::new().retain(index).insert_text_fmt(text, &attrs))
     }
 
     /// Applies formatting attributes to a range starting at `index` for `len` elements.
+    ///
+    /// # Panics
+    ///
+    /// Panics if arrays and maps of an attribute value are nested deeper than 127 levels.
     pub fn format(&mut self, index: u32, len: u32, attrs: &Attrs) {
         self.apply_delta(Delta::new().retain(index).retain_fmt(len, attrs))
     }
@@ -471,6 +481,10 @@ where
     }
 
     /// Inserts or updates an attribute value.
+    ///
+    /// # Panics
+    ///
+    /// Panics if arrays and maps of an inserted [Any] value are nested deeper than 512 levels.
     pub fn insert_attr<'a>(&mut self, name: impl Into<Str>, value: impl Into<In<'a>>) -> Out {
         let (doc, state) = self.txn.split_mut();
         let item = state

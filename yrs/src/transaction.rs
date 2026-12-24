@@ -1088,7 +1088,10 @@ impl TransactionState {
         let mut subdoc = None;
         let mut slot = None;
         let mut content = match value {
-            In::Any(value) => ItemContent::Any(vec![value]),
+            In::Any(value) => {
+                value.assert_content_depth();
+                ItemContent::Any(vec![value])
+            }
             In::Node(node, id) => {
                 let (inner, remainder) = Node::from_delta(*node);
                 delta = remainder;

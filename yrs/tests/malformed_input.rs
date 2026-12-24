@@ -3,9 +3,10 @@
 //! be rejected with an error or be handled gracefully.
 
 use yrs::lib0::{Cursor, Decode, DecoderV1, DecoderV2, Encoder, EncoderV1, Error, Write};
+use yrs::node::Attrs;
 use yrs::{
     Any, ClientID, Delta, DeltaOptions, Doc, IdSet, In, Options, Out, Snapshot, SnapshotFormatter,
-    StateVector, Update,
+    StateVector, Str, Update,
 };
 
 #[test]
@@ -294,4 +295,78 @@ fn pending_update_is_kept_when_state_exceeds_element_limit() {
         .unwrap();
     assert_eq!(txn.node("a").unwrap().len(), count as u32);
     assert_eq!(txn.node("text").unwrap().to_string(), "first second");
+}
+
+fn nested_any(depth: usize) -> Any {
+    (0..depth).fold(Any::Null, |value, _| Any::from(vec![value]))
+}
+
+#[test]
+fn deepest_accepted_values_can_be_decoded() {
+    let value = nested_any(512);
+    let attrs = Attrs::from([(Str::from("key"), nested_any(127))]);
+    let mut doc = Doc::with_client_id(1);
+    let mut txn = doc.transact_mut();
+    txn.node_mut("map")
+        .unwrap()
+        .insert_attr("key", value.clone());
+    txn.node_mut("array").unwrap().insert(0, value.clone());
+    let mut text = txn.node_mut("text").unwrap();
+    text.insert_text_fmt(0, "abc", &attrs);
+    drop(txn);
+
+    let txn = doc.transact();
+    let v1 = txn.encode_state_as_update_v1(&StateVector::default());
+    let v2 = txn.encode_state_as_update_v2(&StateVector::default());
+    for update in [Update::decode_v1(&v1), Update::decode_v2(&v2)] {
+        let mut doc = Doc::new();
+        let mut txn = doc.transact_mut();
+        txn.apply_update(update.unwrap()).unwrap();
+        let expected = Out::from(value.clone());
+        assert_eq!(txn.node("map").unwrap().attr("key"), Some(expected.clone()));
+        assert_eq!(txn.node("array").unwrap().get(0), Some(expected));
+        assert_eq!(
+            txn.node("text").unwrap().delta(&DeltaOptions::default()),
+            Delta::out().insert_text_fmt("abc", &attrs)
+        );
+    }
+}
+
+#[test]
+#[should_panic(expected = "inserted value is nested deeper than 512 levels")]
+fn too_deep_map_value_is_rejected_on_insert() {
+    let mut doc = Doc::new();
+    let mut txn = doc.transact_mut();
+    txn.node_mut("map")
+        .unwrap()
+        .insert_attr("key", nested_any(513));
+}
+
+#[test]
+#[should_panic(expected = "inserted value is nested deeper than 512 levels")]
+fn too_deep_array_value_is_rejected_on_insert() {
+    let mut doc = Doc::new();
+    let mut txn = doc.transact_mut();
+    txn.node_mut("array").unwrap().insert(0, nested_any(513));
+}
+
+#[test]
+#[should_panic(expected = "formatting attribute is nested deeper than 127 levels")]
+fn too_deep_attribute_is_rejected_on_insert() {
+    let mut doc = Doc::new();
+    let mut txn = doc.transact_mut();
+    let attrs = Attrs::from([(Str::from("key"), nested_any(128))]);
+    let mut text = txn.node_mut("text").unwrap();
+    text.insert_text_fmt(0, "abc", &attrs);
+}
+
+#[test]
+#[should_panic(expected = "formatting attribute is nested deeper than 127 levels")]
+fn too_deep_attribute_is_rejected_on_format() {
+    let mut doc = Doc::new();
+    let mut txn = doc.transact_mut();
+    let attrs = Attrs::from([(Str::from("key"), nested_any(128))]);
+    let mut text = txn.node_mut("text").unwrap();
+    text.insert_text(0, "abc");
+    text.format(0, 3, &attrs);
 }
