@@ -2,7 +2,7 @@
 //! None of these inputs should cause a panic, abort or undefined behaviour - they should either
 //! be rejected with an error or be handled gracefully.
 
-use yrs::lib0::{Cursor, Decode, DecoderV1, DecoderV2, Encoder, EncoderV1, Error};
+use yrs::lib0::{Cursor, Decode, DecoderV1, DecoderV2, Encoder, EncoderV1, Error, Write};
 use yrs::{
     Any, ClientID, Delta, DeltaOptions, Doc, IdSet, In, Options, Out, Snapshot, SnapshotFormatter,
     StateVector, Update,
@@ -246,4 +246,52 @@ fn pending_update_does_not_poison_document() {
     let txn = doc.transact();
     let _ = txn.encode_state_as_update_v1(&StateVector::default());
     let _ = txn.encode_state_as_update_v2(&StateVector::default());
+}
+
+#[test]
+fn pending_update_is_kept_when_state_exceeds_element_limit() {
+    // V1 update with a single block of `count` empty JSON strings. V2 encodes them using
+    // a constant number of bytes, so document state goes over the limit of a default V2 decoder.
+    let count = DecoderV2::DEFAULT_ELEMENT_LIMIT + 10_000;
+    let mut encoder = EncoderV1::new();
+    for byte in [1u8, 1, 1, 0, 0x02, 1, 1, b'a'] {
+        encoder.write_u8(byte);
+    }
+    encoder.write_var(count as u32);
+    let mut input = encoder.to_vec();
+    input.resize(input.len() + count, 0); // empty strings
+    input.push(0); // empty delete set
+    let mut doc = Doc::with_client_id(100);
+    doc.transact_mut()
+        .apply_update(Update::decode_v1(&input).unwrap())
+        .unwrap();
+
+    // second update of another client, received before the first one
+    let mut other = Doc::with_client_id(2);
+    let mut txn = other.transact_mut();
+    txn.node_mut("text").unwrap().insert_text(0, "first ");
+    let first = txn.encode_update_v1();
+    drop(txn);
+    let mut txn = other.transact_mut();
+    txn.node_mut("text").unwrap().insert_text(6, "second");
+    let second = txn.encode_update_v1();
+    drop(txn);
+    doc.transact_mut()
+        .apply_update(Update::decode_v1(&second).unwrap())
+        .unwrap();
+
+    let state = doc
+        .transact()
+        .encode_state_as_update_v2(&StateVector::default());
+    let mut decoder = DecoderV2::new(Cursor::new(&state))
+        .unwrap()
+        .with_element_limit(usize::MAX);
+    let mut restored = Doc::with_client_id(101);
+    let mut txn = restored.transact_mut();
+    txn.apply_update(Update::decode(&mut decoder).unwrap())
+        .unwrap();
+    txn.apply_update(Update::decode_v1(&first).unwrap())
+        .unwrap();
+    assert_eq!(txn.node("a").unwrap().len(), count as u32);
+    assert_eq!(txn.node("text").unwrap().to_string(), "first second");
 }
