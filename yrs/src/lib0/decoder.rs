@@ -224,7 +224,9 @@ pub struct DecoderV2<'a> {
 impl<'a> DecoderV2<'a> {
     /// Base number of elements (ie. blocks), that [DecoderV2] allows to decode by default,
     /// regardless of the payload size. See: [DecoderV2::with_element_limit].
-    pub const DEFAULT_ELEMENT_LIMIT: usize = 100_000;
+    ///
+    /// Decoding a million empty shared types takes around 300MB of memory.
+    pub const DEFAULT_ELEMENT_LIMIT: usize = 1_000_000;
 
     /// Number of elements (ie. blocks), that [DecoderV2] allows to decode by default for every
     /// byte of the payload (on top of [DecoderV2::DEFAULT_ELEMENT_LIMIT]).
@@ -237,8 +239,20 @@ impl<'a> DecoderV2<'a> {
     /// an arbitrary number of blocks. To prevent malicious payloads from consuming unbounded
     /// amount of memory and CPU, decoder limits the number of elements it's willing to decode to
     /// `DEFAULT_ELEMENT_LIMIT + DEFAULT_ELEMENTS_PER_BYTE * payload_length`. This limit is
-    /// generous for real-world documents, but it can be changed using
-    /// [DecoderV2::with_element_limit].
+    /// generous for real-world documents, but a valid document can still exceed it, if it has more
+    /// than a million blocks which are almost all empty and alike. The same limit applies to
+    /// [Decode::decode_v2] and functions such as [crate::merge_updates_v2]. To load such document
+    /// from a trusted source, use [DecoderV2::with_element_limit]:
+    ///
+    /// ```rust
+    /// use yrs::lib0::{Cursor, Decode, DecoderV2, Error};
+    /// use yrs::Update;
+    ///
+    /// fn decode_trusted(data: &[u8]) -> Result<Update, Error> {
+    ///     let decoder = DecoderV2::new(Cursor::new(data))?;
+    ///     Update::decode(&mut decoder.with_element_limit(usize::MAX))
+    /// }
+    /// ```
     pub fn new(mut cursor: Cursor<'a>) -> Result<Self, Error> {
         let remaining_elements = Self::default_element_limit(cursor.buf.len());
         if cursor.has_content() {

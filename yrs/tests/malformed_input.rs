@@ -188,7 +188,7 @@ fn v2_many_empty_shared_types_within_limits() {
     {
         let mut txn = doc.transact_mut();
         let mut array = txn.node_mut("array").unwrap();
-        array.insert_range(0, (0..20_000).map(|_| In::from(Delta::new())));
+        array.insert_range(0, (0..150_000).map(|_| In::from(Delta::new())));
     }
     let update = doc
         .transact()
@@ -199,7 +199,7 @@ fn v2_many_empty_shared_types_within_limits() {
     doc2.transact_mut()
         .apply_update(Update::decode_v2(&update).unwrap())
         .ok();
-    assert_eq!(doc2.transact().node("array").unwrap().len(), 20_000);
+    assert_eq!(doc2.transact().node("array").unwrap().len(), 150_000);
 
     // the limit can be adjusted
     let mut decoder = DecoderV2::new(Cursor::new(&update))
