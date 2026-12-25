@@ -2,7 +2,7 @@ use crate::block::{ID, Item, ItemContent, ItemPtr};
 use crate::formatter::{DefaultFormatter, DeltaFormatter};
 use crate::gc::GCCollector;
 use crate::id_set::DeleteSet;
-use crate::lib0::{Encode, Encoder, EncoderV1, EncoderV2};
+use crate::lib0::{Cursor, Decode, DecoderV2, Encode, Encoder, EncoderV1, EncoderV2, Error};
 use crate::node::{Node, NodePtr, TypePtr, TypeRef};
 use crate::node_ref::get_delta;
 use crate::reporter::{NoReporter, Reporter};
@@ -11,7 +11,7 @@ use crate::update::Update;
 use crate::utils::OptionExt;
 use crate::{
     Any, Delta, Doc, IdSet, In, NodeID, NodeRef, Out, Snapshot, StateVector, Str, Uuid,
-    merge_updates_v1, merge_updates_v2,
+    merge_updates_v1,
 };
 use smallvec::SmallVec;
 use std::cell::OnceCell;
@@ -37,8 +37,13 @@ fn merge_pending_v1(update: Vec<u8>, store: &Doc) -> Vec<u8> {
     if merge.is_empty() {
         update
     } else {
-        merge.push_front(update);
-        merge_updates_v1(merge).unwrap()
+        // pending blocks originate from remote (potentially malformed) updates: if they cannot
+        // be merged, return the update without them instead of panicking
+        let parts = std::iter::once(update.as_slice()).chain(merge.iter().map(Vec::as_slice));
+        match merge_updates_v1(parts) {
+            Ok(merged) => merged,
+            Err(_) => update,
+        }
     }
 }
 
@@ -55,9 +60,21 @@ fn merge_pending_v2(update: Vec<u8>, store: &Doc) -> Vec<u8> {
     if merge.is_empty() {
         update
     } else {
-        merge.push_front(update);
-        merge_updates_v2(merge).unwrap()
+        // pending blocks originate from remote (potentially malformed) updates: if they cannot
+        // be merged, return the update without them instead of panicking
+        let parts = std::iter::once(update.as_slice()).chain(merge.iter().map(Vec::as_slice));
+        match parts.map(decode_local_v2).collect::<Result<Vec<_>, _>>() {
+            Ok(updates) => Update::merge_updates(updates).encode_v2(),
+            Err(_) => update,
+        }
     }
+}
+
+/// Decodes a V2 update which was just encoded from the content of a local document. That content
+/// is already in memory, so there's no need to limit the number of decoded elements.
+fn decode_local_v2(update: &[u8]) -> Result<Update, Error> {
+    let decoder = DecoderV2::new(Cursor::new(update))?;
+    Update::decode(&mut decoder.with_element_limit(usize::MAX))
 }
 
 /// A handle used by a [Transaction] to access its [Doc].
@@ -260,12 +277,20 @@ impl<D: DocHandle> Transaction<D> {
         ds.encode(encoder);
     }
 
+    /// Encodes the difference between a given state vector and the current document state, together
+    /// with the pending updates. If pending updates cannot be merged, because their content or the
+    /// document state cannot be decoded back, they are left out of the result (they still remain
+    /// in the document).
     pub fn encode_state_as_update_v1(&self, sv: &StateVector) -> Vec<u8> {
         let mut encoder = EncoderV1::new();
         self.encode_state_as_update(sv, &mut encoder);
         merge_pending_v1(encoder.to_vec(), self.doc())
     }
 
+    /// Encodes the difference between a given state vector and the current document state, together
+    /// with the pending updates. If pending updates cannot be merged, because their content or the
+    /// document state cannot be decoded back, they are left out of the result (they still remain
+    /// in the document).
     pub fn encode_state_as_update_v2(&self, sv: &StateVector) -> Vec<u8> {
         let mut encoder = EncoderV2::new();
         self.encode_state_as_update(sv, &mut encoder);
@@ -1063,7 +1088,10 @@ impl TransactionState {
         let mut subdoc = None;
         let mut slot = None;
         let mut content = match value {
-            In::Any(value) => ItemContent::Any(vec![value]),
+            In::Any(value) => {
+                value.assert_content_depth();
+                ItemContent::Any(vec![value])
+            }
             In::Node(node, id) => {
                 let (inner, remainder) = Node::from_delta(*node);
                 delta = remainder;

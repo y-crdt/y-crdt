@@ -267,6 +267,7 @@ impl<'f, F: DeltaFormatter> Cursor<'f, F> {
     ) -> Option<ItemPtr> {
         match value {
             In::Any(any) => {
+                any.assert_content_depth();
                 self.insert_content(doc, state, ItemContent::Any(vec![any]), attrs, None)
             }
             In::Node(delta, slot) => {
@@ -301,7 +302,10 @@ impl<'f, F: DeltaFormatter> Cursor<'f, F> {
         let mut pending = Vec::new();
         for value in values {
             match value {
-                In::Any(any) => pending.push(any),
+                In::Any(any) => {
+                    any.assert_content_depth();
+                    pending.push(any)
+                }
                 other => {
                     if !pending.is_empty() {
                         let content = ItemContent::Any(std::mem::take(&mut pending));
@@ -325,8 +329,9 @@ impl<'f, F: DeltaFormatter> Cursor<'f, F> {
         attrs: Option<&Attrs>,
         children: Option<crate::Delta<In>>,
     ) -> Option<ItemPtr> {
-        self.split(doc);
         let mut attrs = attrs.cloned().unwrap_or_default();
+        attrs.values().for_each(Any::assert_format_depth);
+        self.split(doc);
         if let Some(current) = self.attrs.as_deref() {
             // attributes active at the cursor position, but not requested, must be unset
             for key in current.keys() {
@@ -363,6 +368,7 @@ impl<'f, F: DeltaFormatter> Cursor<'f, F> {
         mut len: u32,
         attrs: &Attrs,
     ) -> u32 {
+        attrs.values().for_each(Any::assert_format_depth);
         let start_len = len;
         self.split(doc);
         self.minimize_format_changes(attrs);

@@ -1,4 +1,4 @@
-use crate::lib0::{Error, Read, Write};
+use crate::lib0::{Error, MAX_PREALLOC, Read, Write};
 use crate::{Bytes, Str};
 use serde::de::Visitor;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -10,6 +10,14 @@ use std::sync::Arc;
 
 pub const F64_MAX_SAFE_INTEGER: f64 = (i64::pow(2, 53) - 1) as f64;
 pub const F64_MIN_SAFE_INTEGER: f64 = -F64_MAX_SAFE_INTEGER;
+
+/// Maximum nesting depth of arrays and maps accepted by [Any::decode]. Decoding is recursive,
+/// so without a limit a small, deeply nested payload could overflow the stack.
+const MAX_DECODE_DEPTH: usize = 512;
+
+/// Maximum nesting depth of arrays and maps used as values of formatting attributes. V1 encoding
+/// stores them as JSON, which has lower limit than [MAX_DECODE_DEPTH] (it's defined by serde_json).
+const MAX_FORMAT_DEPTH: usize = 127;
 
 /// Any is an enum with a potentially associated value that is used to represent JSON values
 /// and supports efficient lib0 of those values.
@@ -36,7 +44,44 @@ impl Any {
         T::try_from(self)
     }
 
+    /// Checks that a value about to be inserted into a document can be decoded by other peers.
+    ///
+    /// # Panics
+    ///
+    /// Panics if arrays and maps are nested deeper than [MAX_DECODE_DEPTH].
+    pub(crate) fn assert_content_depth(&self) {
+        assert!(
+            self.fits_depth(MAX_DECODE_DEPTH),
+            "inserted value is nested deeper than {MAX_DECODE_DEPTH} levels"
+        );
+    }
+
+    /// Checks that a value of a formatting attribute can be decoded by other peers.
+    ///
+    /// # Panics
+    ///
+    /// Panics if arrays and maps are nested deeper than [MAX_FORMAT_DEPTH].
+    pub(crate) fn assert_format_depth(&self) {
+        assert!(
+            self.fits_depth(MAX_FORMAT_DEPTH),
+            "formatting attribute is nested deeper than {MAX_FORMAT_DEPTH} levels"
+        );
+    }
+
+    /// Checks if arrays and maps are nested at most `max` levels deep.
+    fn fits_depth(&self, max: usize) -> bool {
+        match self {
+            Any::Array(values) => max > 0 && values.iter().all(|v| v.fits_depth(max - 1)),
+            Any::Map(entries) => max > 0 && entries.values().all(|v| v.fits_depth(max - 1)),
+            _ => true,
+        }
+    }
+
     pub fn decode<R: Read>(decoder: &mut R) -> Result<Self, Error> {
+        Self::decode_nested(decoder, 0)
+    }
+
+    fn decode_nested<R: Read>(decoder: &mut R, depth: usize) -> Result<Self, Error> {
         Ok(match decoder.read_u8()? {
             // CASE 127: undefined
             127 => Any::Undefined,
@@ -61,26 +106,32 @@ impl Any {
             }
             // CASE 118: Map<string,Any>
             118 => {
+                if depth >= MAX_DECODE_DEPTH {
+                    return Err(Error::UnexpectedValue);
+                }
                 let len: usize = decoder.read_var()?;
-                // `len` is attacker-controlled; a fallible reservation avoids an allocation bomb
-                // (see `Update::decode`'s `try_reserve`).
+                // `len` is attacker-controlled; a fallible and capped reservation avoids
+                // an allocation bomb (see `Update::decode`'s `try_reserve`).
                 let mut map = HashMap::new();
-                map.try_reserve(len)?;
+                map.try_reserve(len.min(MAX_PREALLOC))?;
                 for _ in 0..len {
                     let key = decoder.read_string()?;
-                    map.insert(key.into(), Any::decode(decoder)?);
+                    map.insert(key.into(), Any::decode_nested(decoder, depth + 1)?);
                 }
                 Any::Map(Arc::new(map))
             }
             // CASE 117: Array<Any>
             117 => {
+                if depth >= MAX_DECODE_DEPTH {
+                    return Err(Error::UnexpectedValue);
+                }
                 let len: usize = decoder.read_var()?;
-                // `len` is attacker-controlled; a fallible reservation avoids an allocation bomb
-                // (see `Update::decode`'s `try_reserve`).
+                // `len` is attacker-controlled; a fallible and capped reservation avoids
+                // an allocation bomb (see `Update::decode`'s `try_reserve`).
                 let mut arr = Vec::new();
-                arr.try_reserve(len)?;
+                arr.try_reserve(len.min(MAX_PREALLOC))?;
                 for _ in 0..len {
-                    arr.push(Any::decode(decoder)?);
+                    arr.push(Any::decode_nested(decoder, depth + 1)?);
                 }
                 Any::Array(Arc::from(arr))
             }

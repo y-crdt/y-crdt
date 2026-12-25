@@ -55,6 +55,24 @@ fn push_coalesced<T: Merge, A: smallvec::Array<Item = (Range<u32>, T)>>(
     vec.push((range, value));
 }
 
+impl IdRanges<()> {
+    /// Creates [IdRanges] from entries which may be empty, unsorted or overlapping
+    /// (ie. decoded from an untrusted input).
+    pub(crate) fn from_unordered(mut entries: SmallVec<[(Range<u32>, ()); 1]>) -> Self {
+        let is_normalized = entries.iter().all(|(r, _)| r.start < r.end)
+            && entries.windows(2).all(|w| w[0].0.end < w[1].0.start);
+        if is_normalized {
+            return IdRanges(entries);
+        }
+        entries.sort_unstable_by_key(|(r, _)| r.start);
+        let mut ranges = SmallVec::new();
+        for (range, value) in entries {
+            push_coalesced(&mut ranges, range, value);
+        }
+        IdRanges(ranges)
+    }
+}
+
 impl<T: Merge> IdRanges<T> {
     #[inline]
     pub fn new() -> Self {

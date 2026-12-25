@@ -1,5 +1,5 @@
 use crate::block::ClientID;
-use crate::lib0::{Cursor, Decode, Decoder, DecoderV2, Encode, Encoder, EncoderV2};
+use crate::lib0::{Cursor, Decode, Decoder, DecoderV2, Encode, Encoder, EncoderV2, MAX_PREALLOC};
 use crate::utils::client_hasher::ClientHasher;
 use crate::{ID, IdSet};
 use std::cmp::Ordering;
@@ -116,7 +116,7 @@ impl Decode for StateVector {
     fn decode<D: Decoder>(decoder: &mut D) -> Result<Self, crate::lib0::Error> {
         let len = decoder.read_var::<u32>()? as usize;
         let mut sv = HashMap::with_hasher(BuildHasherDefault::default());
-        sv.try_reserve(len)?;
+        sv.try_reserve(len.min(MAX_PREALLOC))?;
         let mut i = 0;
         while i < len {
             let client: u64 = decoder.read_var()?;

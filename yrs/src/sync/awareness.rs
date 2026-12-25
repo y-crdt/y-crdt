@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use thiserror::Error;
 
 use crate::block::ClientID;
-use crate::lib0::{Decode, Decoder, Encode, Encoder};
+use crate::lib0::{Decode, Decoder, Encode, Encoder, MAX_PREALLOC};
 
 /// Timestamp used by [crate::sync::Awareness] to tag most recent updates.
 pub type Timestamp = u64;
@@ -252,7 +252,7 @@ impl Decode for AwarenessUpdate {
     fn decode<D: Decoder>(decoder: &mut D) -> Result<Self, crate::lib0::Error> {
         let len: usize = decoder.read_var()?;
         let mut clients = HashMap::new();
-        clients.try_reserve(len)?;
+        clients.try_reserve(len.min(MAX_PREALLOC))?;
         for _ in 0..len {
             let client_id = ClientID::new(decoder.read_var::<u64>()?);
             let clock: u32 = decoder.read_var()?;

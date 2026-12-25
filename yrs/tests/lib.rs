@@ -2,6 +2,7 @@ mod array;
 mod compatibility;
 mod edit_traces;
 mod formatter;
+mod malformed_input;
 mod map;
 mod text;
 #[cfg(feature = "weak")]
