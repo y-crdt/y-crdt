@@ -1522,15 +1522,18 @@ impl Item {
         info
     }
 
-    pub(crate) fn gc(&mut self, collector: &mut GCCollector, parent_gc: bool) {
+    pub(crate) fn gc(&mut self, collector: &mut GCCollector) {
         if self.is_deleted() {
-            self.content.gc(collector);
-            let len = self.len();
-            if parent_gc {
-                collector.mark(&self.id);
-            } else {
-                self.content = ItemContent::Deleted(len);
+            // nodes can be nested arbitrarily deep, so recursion could overflow the stack
+            let mut stack = Vec::new();
+            self.content.take_children(&mut stack);
+            while let Some(mut item) = stack.pop() {
+                if item.is_deleted() {
+                    item.content.take_children(&mut stack);
+                    collector.mark(&item.id);
+                }
             }
+            self.content = ItemContent::Deleted(self.len());
         }
     }
 }
@@ -2130,25 +2133,23 @@ impl ItemContent {
         }
     }
 
-    pub(crate) fn gc(&mut self, collector: &mut GCCollector) {
-        match self {
-            ItemContent::Node(branch) => {
-                let mut curr = branch.start.take();
-                while let Some(mut item) = curr {
-                    curr = item.right.clone();
-                    item.gc(collector, true);
-                }
+    /// Detaches all children of a node, including overridden map entries, and pushes them onto the
+    /// `stack`.
+    fn take_children(&mut self, stack: &mut Vec<ItemPtr>) {
+        if let ItemContent::Node(branch) = self {
+            let mut curr = branch.start.take();
+            while let Some(item) = curr {
+                curr = item.right;
+                stack.push(item);
+            }
 
-                for (_, ptr) in branch.map.drain() {
-                    curr = Some(ptr);
-                    while let Some(mut item) = curr {
-                        curr = item.left.clone();
-                        item.gc(collector, true);
-                        continue;
-                    }
+            for (_, ptr) in branch.map.drain() {
+                curr = Some(ptr);
+                while let Some(item) = curr {
+                    curr = item.left;
+                    stack.push(item);
                 }
             }
-            _ => {}
         }
     }
 }
