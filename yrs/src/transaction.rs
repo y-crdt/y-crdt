@@ -891,8 +891,26 @@ impl TransactionState {
     }
     /// Delete item under given pointer.
     /// Returns true if block was successfully deleted, false if it was already deleted in the past.
-    pub(crate) fn delete(&mut self, doc: &mut Doc, mut item: ItemPtr) -> bool {
-        let mut recurse = Vec::new();
+    pub(crate) fn delete(&mut self, doc: &mut Doc, item: ItemPtr) -> bool {
+        // nodes can be nested arbitrarily deep, so recursion could overflow the stack
+        let mut stack = Vec::new();
+        let result = self.delete_item(doc, item, &mut stack);
+        while let Some(ptr) = stack.pop() {
+            let id = *ptr.id();
+            if !self.delete_item(doc, ptr, &mut stack) {
+                // Whis will be gc'd later and we want to merge it if possible
+                // We try to merge all deleted items after each transaction,
+                // but we have no knowledge about that this needs to be merged
+                // since it is not in transaction.ds. Hence we add it to transaction._mergeStructs
+                self.merge_blocks.push(id);
+            }
+        }
+
+        result
+    }
+
+    /// Deletes a single item, pushing its children onto the `stack` with the first one on top.
+    fn delete_item(&mut self, doc: &mut Doc, mut item: ItemPtr, stack: &mut Vec<ItemPtr>) -> bool {
         let mut result = false;
 
         if !item.is_deleted() {
@@ -927,18 +945,20 @@ impl TransactionState {
                     }
                     let mut ptr = branch_ptr.start;
                     self.changed.remove(&branch_ptr);
+                    let first_child = stack.len();
 
                     while let Some(item) = ptr.as_deref() {
                         if !item.is_deleted() {
-                            recurse.push(ptr.unwrap());
+                            stack.push(ptr.unwrap());
                         }
 
                         ptr = item.right.clone();
                     }
 
                     for ptr in branch_ptr.map.values() {
-                        recurse.push(ptr.clone());
+                        stack.push(ptr.clone());
                     }
+                    stack[first_child..].reverse();
                 }
                 _ => { /* nothing to do for other content types */ }
             }
@@ -951,17 +971,6 @@ impl TransactionState {
                 }
             }
             result = true;
-        }
-
-        for &ptr in recurse.iter() {
-            let id = *ptr.id();
-            if !self.delete(doc, ptr) {
-                // Whis will be gc'd later and we want to merge it if possible
-                // We try to merge all deleted items after each transaction,
-                // but we have no knowledge about that this needs to be merged
-                // since it is not in transaction.ds. Hence we add it to transaction._mergeStructs
-                self.merge_blocks.push(id);
-            }
         }
 
         result

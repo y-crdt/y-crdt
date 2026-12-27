@@ -4,8 +4,8 @@ use yrs::lib0::Decode;
 use yrs::node::Path;
 use yrs::test_utils::{RngExt, exchange_updates, on_commit, run_scenario};
 use yrs::{
-    Any, Attribute, ClientID, Delta, Doc, DocHandle, In, NodeRef, Out, StateVector, Str,
-    Transaction, TransactionMut, Update, any,
+    Any, Attribute, ClientID, Delta, Doc, DocHandle, ID, In, NodeID, NodeRef, Out, StateVector,
+    Str, Transaction, TransactionMut, Update, any,
 };
 
 #[test]
@@ -888,4 +888,38 @@ fn nested_map_integrated_after_a_clock_gap_reports_its_changes() {
         Some(Out::Any(Any::from(2)))
     );
     assert_eq!(events, 1);
+}
+
+#[test]
+fn delete_deeply_nested_maps() {
+    const DEPTH: u32 = 50_000;
+
+    let mut d1 = Doc::with_client_id(1);
+    let mut t1 = d1.transact_mut();
+    let mut parent = NodeID::root("map");
+    for _ in 0..DEPTH {
+        let mut id = ID::new(ClientID::new(1), 0);
+        let nested = In::Node(Box::new(Delta::new()), Some(&mut id));
+        t1.node_mut(parent).unwrap().insert_attr("key", nested);
+        parent = id.into();
+    }
+    drop(t1);
+
+    let mut d2 = Doc::with_client_id(2);
+    exchange_updates(&mut [&mut d1, &mut d2]);
+
+    d1.transact_mut()
+        .node_mut("map")
+        .unwrap()
+        .remove_attr("key");
+    exchange_updates(&mut [&mut d1, &mut d2]);
+
+    for doc in [&d1, &d2] {
+        let txn = doc.transact();
+        assert_eq!(txn.node("map").unwrap().attr_len(), 0);
+        assert!(txn.node(parent.clone()).is_none(), "should be GCed");
+        let deleted = txn.snapshot().delete_set;
+        assert!(deleted.contains(&ID::new(ClientID::new(1), 0)));
+        assert!(deleted.contains(&ID::new(ClientID::new(1), DEPTH - 1)));
+    }
 }
